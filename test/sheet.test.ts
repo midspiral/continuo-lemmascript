@@ -9,6 +9,7 @@ import {
 } from "../src/index.js"
 import {
   DEFAULT_GRID_BOUNDS,
+  applySheetPlan,
   cellKey,
   colToLetters,
   collectStaticRefs,
@@ -27,6 +28,7 @@ import {
   parseCellKey,
   parseFormula,
   planFill,
+  planSetCell,
   planStructuralEdit,
   printFormula,
   readCell,
@@ -927,4 +929,105 @@ test("M3 serialization rejects corrupt payloads and preserves full AST across ro
   })
   assert.equal(badProg2.ok, false)
   if (!badProg2.ok) assert.equal(badProg2.code, "INVALID_ARITY")
+})
+
+test("M3 P1 regression: parser, validator, fill, structural rewrite, and reload agree on MAX_FORMULA_DEPTH", () => {
+  const bounds: GridBounds = { maxRows: 20, maxCols: 10, maxRangeCells: 100 }
+
+  // 1. 258 chained ones (AST depth 257 > 256) MUST be rejected at parse time (never create an unloadable workbook!)
+  const ones258 = `=${Array.from({ length: 258 }, () => "1").join("+")}`
+  const reject258 = parseFormula(ones258, bounds)
+  assert.equal(reject258.ok, false)
+  if (!reject258.ok) assert.equal(reject258.code, "DEPTH_LIMIT_EXCEEDED")
+
+  // 2. 257 chained ones (AST depth 256 == MAX_FORMULA_DEPTH) parses, evaluates to 257, saves, and reloads cleanly!
+  const ones257 = `=${Array.from({ length: 257 }, () => "1").join("+")}`
+  let s1 = mustOk(setCell(createSheet(bounds), { row: 0, col: 0 }, ones257), "257 ones").state
+  assert.deepEqual(readCell(s1, { row: 0, col: 0 }).outcome, { tag: "Value", value: numVal(257) })
+  const r1 = mustOk(reloadSheet(JSON.parse(JSON.stringify(serializeSheet(s1.sheet))), s1.engine.revision), "reload 257 ones")
+  assert.deepEqual(readCell(r1.state, { row: 0, col: 0 }).outcome, { tag: "Value", value: numVal(257) })
+
+  // 3. Depth-256 formula wrapping SUM(A1:A2) (255 nested IFERRORs -> SUM at depth 255 -> leaf at 256)
+  //    MUST remain reloadable after BOTH out-of-bounds fill AND row deletion turning SUM(A1:A2) into SUM(#REF!)!
+  const wrapDepth255 = (inner: string): string =>
+    `=${"IFERROR(".repeat(255)}${inner}${", 0)".repeat(255)}`
+  const deepSum = wrapDepth255("SUM(A1:A2)")
+  let s2 = mustOk(
+    setCells(createSheet(bounds), [
+      { coord: { row: 0, col: 0 }, input: "10" },
+      { coord: { row: 1, col: 0 }, input: "20" },
+      { coord: { row: 3, col: 1 }, input: deepSum }, // B4
+    ]),
+    "deep SUM at exact depth 256",
+  ).state
+  assert.deepEqual(readCell(s2, { row: 3, col: 1 }).outcome, { tag: "Value", value: numVal(30) })
+  mustOk(reloadSheet(JSON.parse(JSON.stringify(serializeSheet(s2.sheet))), s2.engine.revision), "reload before edits")
+
+  // 3a. Fill up by 1 row (B4 -> B3) shifts A1:A2 -> row -1 -> SUM(#REF!), MUST still save and reload!
+  const sFill = mustOk(fillRange(s2, { row: 3, col: 1 }, { row: 2, col: 1 }, { row: 2, col: 1 }), "fill deep SUM OOB").state
+  const reloadedFill = mustOk(
+    reloadSheet(JSON.parse(JSON.stringify(serializeSheet(sFill.sheet))), sFill.engine.revision),
+    "reload deep SUM after OOB fill",
+  )
+  assert.deepEqual(readCell(reloadedFill.state, { row: 2, col: 1 }).outcome, { tag: "Value", value: numVal(0) })
+
+  // 3b. Delete rows 1..2 turns SUM(A1:A2) into SUM(#REF!), MUST still save and reload!
+  const sDel = mustOk(deleteRows(s2, 0, 2), "delete rows of deep SUM").state
+  const reloadedDel = mustOk(
+    reloadSheet(JSON.parse(JSON.stringify(serializeSheet(sDel.sheet))), sDel.engine.revision),
+    "reload deep SUM after row delete",
+  )
+  assert.deepEqual(readCell(reloadedDel.state, { row: 1, col: 1 }).outcome, { tag: "Value", value: numVal(0) })
+
+  // 4. Depth-257 formula wrapping SUM(A1:A2) (256 nested IFERRORs -> leaf at 257) is rejected upfront!
+  const tooDeepSum = `=${"IFERROR(".repeat(256)}SUM(A1:A2)${", 0)".repeat(256)}`
+  const rejectDeep = parseFormula(tooDeepSum, bounds)
+  assert.equal(rejectDeep.ok, false)
+  if (!rejectDeep.ok) assert.equal(rejectDeep.code, "DEPTH_LIMIT_EXCEEDED")
+})
+
+test("M3 P2 regression: wide SUM with 5,000 and 50,000 scalar arguments fills, rewrites, saves, and evaluates without stack overflow", () => {
+  const bounds: GridBounds = { maxRows: 20, maxCols: 10, maxRangeCells: 100 }
+
+  // 5,000 scalar arguments: evaluate, fill, deleteRows, save/reload
+  const args5k = Array.from({ length: 5_000 }, (_, i) => (i === 0 ? "A1" : "1")).join(",")
+  let s = mustOk(
+    setCells(createSheet(bounds), [
+      { coord: { row: 0, col: 0 }, input: "10" },
+      { coord: { row: 1, col: 0 }, input: "20" },
+      { coord: { row: 0, col: 1 }, input: `=SUM(${args5k})` }, // B1
+    ]),
+    "set 5k-arg SUM",
+  ).state
+  assert.deepEqual(readCell(s, { row: 0, col: 1 }).outcome, { tag: "Value", value: numVal(5009) })
+
+  // Fill B1 -> B2 (previously overflowed JS stack in fillSumArgs!)
+  s = mustOk(fillRange(s, { row: 0, col: 1 }, { row: 1, col: 1 }, { row: 1, col: 1 }), "fill 5k-arg SUM").state
+  assert.deepEqual(readCell(s, { row: 1, col: 1 }).outcome, { tag: "Value", value: numVal(5019) })
+
+  // Structural insertRows on 5k-arg SUM
+  s = mustOk(insertRows(s, 0, 1), "insertRows on 5k-arg SUM").state
+  assert.deepEqual(readCell(s, { row: 2, col: 1 }).outcome, { tag: "Value", value: numVal(5019) })
+
+  // Save and reload 5k-arg SUM
+  const r5k = mustOk(reloadSheet(JSON.parse(JSON.stringify(serializeSheet(s.sheet))), s.engine.revision), "reload 5k-arg SUM")
+  assert.deepEqual(readCell(r5k.state, { row: 2, col: 1 }).outcome, { tag: "Value", value: numVal(5019) })
+
+  // 50,000 scalar arguments: fill + structural edit + evaluate
+  const args50k = Array.from({ length: 50_000 }, () => "1").join(",")
+  let s50 = mustOk(setCell(createSheet(bounds), { row: 0, col: 0 }, `=SUM(${args50k})`), "set 50k-arg SUM").state
+  s50 = mustOk(fillRange(s50, { row: 0, col: 0 }, { row: 1, col: 0 }, { row: 1, col: 0 }), "fill 50k-arg SUM").state
+  assert.deepEqual(readCell(s50, { row: 1, col: 0 }).outcome, { tag: "Value", value: numVal(50_000) })
+})
+
+test("M3 stale plan guard rejects applying an edit plan prepared against an older sheet snapshot", () => {
+  const s0 = createSheet(DEFAULT_GRID_BOUNDS)
+  const stalePlan = planSetCell(s0.sheet, { row: 0, col: 0 }, "1")
+  assert.equal(stalePlan.ok, true)
+
+  // Advance s0 -> s1 with a different edit
+  const s1 = mustOk(setCell(s0, { row: 0, col: 1 }, "2"), "advance to s1").state
+  const staleApply = applySheetPlan(s1, stalePlan)
+  assert.equal(staleApply.ok, false)
+  if (!staleApply.ok) assert.equal(staleApply.code, "STALE_PLAN")
 })

@@ -7,42 +7,53 @@
 //      partial contraction, empty -> BrokenRange, flag preservation)
 //   4. Formula-level structural in-bounds preservation
 
-// ── 0. Structural Measure for Mutually Recursive FormulaExpr / seq<SumArg> ──
+// ── 0. Canonical Formula AST Depth (matches `formulaAstDepth` in `sheet.ts`) ─
 
-ghost function FormulaSize(expr: FormulaExpr): nat
-  ensures FormulaSize(expr) >= 1
+ghost function MaxNat(a: nat, b: nat): nat
+{
+  if a >= b then a else b
+}
+
+ghost function FormulaDepth(expr: FormulaExpr): nat
   decreases expr
 {
   match expr {
-    case FLit(_) => 1
-    case FCellRef(_) => 1
-    case FAdd(l, r) => 1 + FormulaSize(l) + FormulaSize(r)
-    case FGreater(l, r) => 1 + FormulaSize(l) + FormulaSize(r)
-    case FIf(t, y, n) => 1 + FormulaSize(t) + FormulaSize(y) + FormulaSize(n)
-    case FIfError(e, fb) => 1 + FormulaSize(e) + FormulaSize(fb)
-    case FSum(args) => 1 + SumArgsSize(args, 0)
+    case FLit(_) => 0
+    case FCellRef(_) => 0
+    case FAdd(l, r) => 1 + MaxNat(FormulaDepth(l), FormulaDepth(r))
+    case FGreater(l, r) => 1 + MaxNat(FormulaDepth(l), FormulaDepth(r))
+    case FIf(t, y, n) => 1 + MaxNat(FormulaDepth(t), MaxNat(FormulaDepth(y), FormulaDepth(n)))
+    case FIfError(e, fb) => 1 + MaxNat(FormulaDepth(e), FormulaDepth(fb))
+    case FSum(args) => 1 + SumArgsMaxDepth(args, 0)
   }
 }
 
-ghost function SumArgSize(a: SumArg): nat
-  ensures SumArgSize(a) >= 1
-  ensures a.SumExpr? ==> FormulaSize(a.expr) < SumArgSize(a)
+ghost function SumArgDepth(a: SumArg): nat
   decreases a
 {
   match a {
-    case SumRange(_) => 1
-    case SumExpr(e) => 1 + FormulaSize(e)
+    case SumRange(_) => 0
+    case SumExpr(e) => FormulaDepth(e)
   }
 }
 
-ghost function SumArgsSize(args: seq<SumArg>, idx: int): nat
+ghost function SumArgsMaxDepth(args: seq<SumArg>, idx: int): nat
   requires 0 <= idx <= |args|
-  ensures SumArgsSize(args, idx) >= 1
-  ensures idx < |args| ==> SumArgSize(args[idx]) < SumArgsSize(args, idx)
   decreases args, |args| - idx
 {
-  if idx == |args| then 1
-  else 1 + SumArgSize(args[idx]) + SumArgsSize(args, idx + 1)
+  if idx == |args| then 0
+  else MaxNat(SumArgDepth(args[idx]), SumArgsMaxDepth(args, idx + 1))
+}
+
+lemma SumArgsMaxDepthEq(a: seq<SumArg>, b: seq<SumArg>, idx: int)
+  requires |a| == |b| && 0 <= idx <= |a|
+  requires forall i :: idx <= i < |a| ==> SumArgDepth(a[i]) == SumArgDepth(b[i])
+  ensures SumArgsMaxDepth(a, idx) == SumArgsMaxDepth(b, idx)
+  decreases |a| - idx
+{
+  if idx < |a| {
+    SumArgsMaxDepthEq(a, b, idx + 1);
+  }
 }
 
 // ── 1. Fill Coordinate Laws ──────────────────────────────────────────────────
@@ -116,7 +127,7 @@ lemma FillFormulaZeroIsIdentity(
 )
   requires formulaRefsInBounds(expr, maxRows, maxCols)
   ensures fillFormula(expr, 0, 0, maxRows, maxCols) == expr
-  decreases FormulaSize(expr)
+  decreases expr
 {
   match expr {
     case FLit(_) =>
@@ -135,30 +146,27 @@ lemma FillFormulaZeroIsIdentity(
       FillFormulaZeroIsIdentity(e, maxRows, maxCols);
       FillFormulaZeroIsIdentity(fb, maxRows, maxCols);
     case FSum(args) =>
-      FillSumArgsZeroIsIdentity(args, 0, maxRows, maxCols);
-      assert args[0..] == args;
+      var out := fillFormula(expr, 0, 0, maxRows, maxCols).args;
+      forall i | 0 <= i < |args|
+        ensures out[i] == args[i]
+      {
+        FillSumArgZeroIsIdentity(args[i], maxRows, maxCols);
+      }
+      assert out == args;
   }
 }
 
-lemma FillSumArgsZeroIsIdentity(
-  args: seq<SumArg>,
-  idx: int,
+lemma FillSumArgZeroIsIdentity(
+  a: SumArg,
   maxRows: int,
   maxCols: int
 )
-  requires 0 <= idx <= |args|
-  requires sumArgsInBounds(args, idx, maxRows, maxCols)
-  ensures fillSumArgs(args, idx, 0, 0, maxRows, maxCols) == args[idx..]
-  decreases SumArgsSize(args, idx)
+  requires sumArgInBounds(a, maxRows, maxCols)
+  ensures fillSumArg(a, 0, 0, maxRows, maxCols) == a
+  decreases a
 {
-  if idx < |args| {
-    FillSumArgsZeroIsIdentity(args, idx + 1, maxRows, maxCols);
-    var a := args[idx];
-    if a.SumExpr? {
-      assert a in args;
-      FillFormulaZeroIsIdentity(a.expr, maxRows, maxCols);
-    }
-    assert [a] + args[idx + 1..] == args[idx..];
+  if a.SumExpr? {
+    FillFormulaZeroIsIdentity(a.expr, maxRows, maxCols);
   }
 }
 
@@ -170,7 +178,7 @@ lemma FillFormulaPreservesInBounds(
   maxCols: int
 )
   ensures formulaRefsInBounds(fillFormula(expr, dRow, dCol, maxRows, maxCols), maxRows, maxCols)
-  decreases FormulaSize(expr)
+  decreases expr
 {
   match expr {
     case FLit(_) =>
@@ -189,72 +197,86 @@ lemma FillFormulaPreservesInBounds(
       FillFormulaPreservesInBounds(e, dRow, dCol, maxRows, maxCols);
       FillFormulaPreservesInBounds(fb, dRow, dCol, maxRows, maxCols);
     case FSum(args) =>
-      FillSumArgsPreservesInBounds(args, 0, dRow, dCol, maxRows, maxCols);
+      var out := fillFormula(expr, dRow, dCol, maxRows, maxCols).args;
+      forall a | a in out
+        ensures sumArgInBounds(a, maxRows, maxCols)
+      {
+        var i :| 0 <= i < |args| && a == fillSumArg(args[i], dRow, dCol, maxRows, maxCols);
+        FillSumArgPreservesInBounds(args[i], dRow, dCol, maxRows, maxCols);
+      }
   }
 }
 
-lemma SumArgsInBoundsCons(
-  head: SumArg,
-  tail: seq<SumArg>,
-  maxRows: int,
-  maxCols: int
-)
-  requires (if head.SumRange? then rangeRefInBounds(head.range, maxRows, maxCols) else formulaRefsInBounds(head.expr, maxRows, maxCols))
-  requires sumArgsInBounds(tail, 0, maxRows, maxCols)
-  ensures sumArgsInBounds([head] + tail, 0, maxRows, maxCols)
-{
-  SumArgsInBoundsShift([head] + tail, tail, 1, 0, maxRows, maxCols);
-}
-
-lemma SumArgsInBoundsShift(
-  a: seq<SumArg>,
-  b: seq<SumArg>,
-  ia: int,
-  ib: int,
-  maxRows: int,
-  maxCols: int
-)
-  requires 0 <= ia <= |a| && 0 <= ib <= |b|
-  requires |a| - ia == |b| - ib
-  requires a[ia..] == b[ib..]
-  ensures sumArgsInBounds(a, ia, maxRows, maxCols) == sumArgsInBounds(b, ib, maxRows, maxCols)
-  decreases |a| - ia
-{
-  if ia < |a| {
-    assert a[ia] == b[ib];
-    assert a[ia + 1..] == b[ib + 1..];
-    SumArgsInBoundsShift(a, b, ia + 1, ib + 1, maxRows, maxCols);
-  }
-}
-
-lemma FillSumArgsPreservesInBounds(
-  args: seq<SumArg>,
-  idx: int,
+lemma FillSumArgPreservesInBounds(
+  a: SumArg,
   dRow: int,
   dCol: int,
   maxRows: int,
   maxCols: int
 )
-  requires 0 <= idx <= |args|
-  ensures sumArgsInBounds(fillSumArgs(args, idx, dRow, dCol, maxRows, maxCols), 0, maxRows, maxCols)
-  decreases SumArgsSize(args, idx)
+  ensures sumArgInBounds(fillSumArg(a, dRow, dCol, maxRows, maxCols), maxRows, maxCols)
+  decreases a
 {
-  if idx < |args| {
-    FillSumArgsPreservesInBounds(args, idx + 1, dRow, dCol, maxRows, maxCols);
-    var rest := fillSumArgs(args, idx + 1, dRow, dCol, maxRows, maxCols);
-    var a := args[idx];
-    if a.SumRange? {
-      var r := fillRangeRef(a.range, dRow, dCol, maxRows, maxCols);
-      if r.ValidRange? {
-        SumArgsInBoundsCons(SumRange(r.range), rest, maxRows, maxCols);
-      } else {
-        SumArgsInBoundsCons(SumExpr(FCellRef(CellRefTarget.BrokenRef)), rest, maxRows, maxCols);
+  if a.SumExpr? {
+    FillFormulaPreservesInBounds(a.expr, dRow, dCol, maxRows, maxCols);
+  }
+}
+
+/**
+ * Theorem (Fill Depth Invariance):
+ * Filling a formula NEVER changes its canonical AST depth (even when an
+ * out-of-bounds `SumRange` rewrites to `SumExpr(FCellRef(BrokenRef))`),
+ * so a valid workbook can never become unloadable after a fill.
+ */
+lemma FillFormulaPreservesDepth(
+  expr: FormulaExpr,
+  dRow: int,
+  dCol: int,
+  maxRows: int,
+  maxCols: int
+)
+  ensures FormulaDepth(fillFormula(expr, dRow, dCol, maxRows, maxCols)) == FormulaDepth(expr)
+  decreases expr
+{
+  match expr {
+    case FLit(_) =>
+    case FCellRef(_) =>
+    case FAdd(l, r) =>
+      FillFormulaPreservesDepth(l, dRow, dCol, maxRows, maxCols);
+      FillFormulaPreservesDepth(r, dRow, dCol, maxRows, maxCols);
+    case FGreater(l, r) =>
+      FillFormulaPreservesDepth(l, dRow, dCol, maxRows, maxCols);
+      FillFormulaPreservesDepth(r, dRow, dCol, maxRows, maxCols);
+    case FIf(t, y, n) =>
+      FillFormulaPreservesDepth(t, dRow, dCol, maxRows, maxCols);
+      FillFormulaPreservesDepth(y, dRow, dCol, maxRows, maxCols);
+      FillFormulaPreservesDepth(n, dRow, dCol, maxRows, maxCols);
+    case FIfError(e, fb) =>
+      FillFormulaPreservesDepth(e, dRow, dCol, maxRows, maxCols);
+      FillFormulaPreservesDepth(fb, dRow, dCol, maxRows, maxCols);
+    case FSum(args) =>
+      var out := fillFormula(expr, dRow, dCol, maxRows, maxCols).args;
+      forall i | 0 <= i < |args|
+        ensures SumArgDepth(out[i]) == SumArgDepth(args[i])
+      {
+        FillSumArgPreservesDepth(args[i], dRow, dCol, maxRows, maxCols);
       }
-    } else {
-      assert a in args;
-      FillFormulaPreservesInBounds(a.expr, dRow, dCol, maxRows, maxCols);
-      SumArgsInBoundsCons(SumExpr(fillFormula(a.expr, dRow, dCol, maxRows, maxCols)), rest, maxRows, maxCols);
-    }
+      SumArgsMaxDepthEq(out, args, 0);
+  }
+}
+
+lemma FillSumArgPreservesDepth(
+  a: SumArg,
+  dRow: int,
+  dCol: int,
+  maxRows: int,
+  maxCols: int
+)
+  ensures SumArgDepth(fillSumArg(a, dRow, dCol, maxRows, maxCols)) == SumArgDepth(a)
+  decreases a
+{
+  if a.SumExpr? {
+    FillFormulaPreservesDepth(a.expr, dRow, dCol, maxRows, maxCols);
   }
 }
 
@@ -573,7 +595,7 @@ lemma RewriteFormulaStructPreservesInBounds(
   requires formulaRefsInBounds(expr, maxRows, maxCols)
   requires structuralOpValid(op, maxRows, maxCols)
   ensures formulaRefsInBounds(rewriteFormulaStruct(expr, op, maxRows, maxCols), maxRows, maxCols)
-  decreases FormulaSize(expr)
+  decreases expr
 {
   match expr {
     case FLit(_) =>
@@ -595,39 +617,90 @@ lemma RewriteFormulaStructPreservesInBounds(
       RewriteFormulaStructPreservesInBounds(e, op, maxRows, maxCols);
       RewriteFormulaStructPreservesInBounds(fb, op, maxRows, maxCols);
     case FSum(args) =>
-      RewriteSumArgsStructPreservesInBounds(args, 0, op, maxRows, maxCols);
+      var out := rewriteFormulaStruct(expr, op, maxRows, maxCols).args;
+      forall a | a in out
+        ensures sumArgInBounds(a, maxRows, maxCols)
+      {
+        var i :| 0 <= i < |args| && a == rewriteSumArgStruct(args[i], op, maxRows, maxCols);
+        RewriteSumArgStructPreservesInBounds(args[i], op, maxRows, maxCols);
+      }
   }
 }
 
-lemma RewriteSumArgsStructPreservesInBounds(
-  args: seq<SumArg>,
-  idx: int,
+lemma RewriteSumArgStructPreservesInBounds(
+  a: SumArg,
   op: StructuralOp,
   maxRows: int,
   maxCols: int
 )
-  requires 0 <= idx <= |args|
-  requires sumArgsInBounds(args, idx, maxRows, maxCols)
+  requires sumArgInBounds(a, maxRows, maxCols)
   requires structuralOpValid(op, maxRows, maxCols)
-  ensures sumArgsInBounds(rewriteSumArgsStruct(args, idx, op, maxRows, maxCols), 0, maxRows, maxCols)
-  decreases SumArgsSize(args, idx)
+  ensures sumArgInBounds(rewriteSumArgStruct(a, op, maxRows, maxCols), maxRows, maxCols)
+  decreases a
 {
-  if idx < |args| {
-    RewriteSumArgsStructPreservesInBounds(args, idx + 1, op, maxRows, maxCols);
-    var rest := rewriteSumArgsStruct(args, idx + 1, op, maxRows, maxCols);
-    var a := args[idx];
-    if a.SumRange? {
-      RewriteRangeRefStructBoundingBox(a.range, op, maxRows, maxCols);
-      var r := rewriteRangeRefStruct(a.range, op, maxRows, maxCols);
-      if r.ValidRange? {
-        SumArgsInBoundsCons(SumRange(r.range), rest, maxRows, maxCols);
-      } else {
-        SumArgsInBoundsCons(SumExpr(FCellRef(CellRefTarget.BrokenRef)), rest, maxRows, maxCols);
+  if a.SumRange? {
+    RewriteRangeRefStructBoundingBox(a.range, op, maxRows, maxCols);
+  } else {
+    RewriteFormulaStructPreservesInBounds(a.expr, op, maxRows, maxCols);
+  }
+}
+
+/**
+ * Theorem (Structural Rewrite Depth Invariance):
+ * Structural row/column edits NEVER change a formula's canonical AST depth
+ * (even when a deleted `SumRange` rewrites to `SumExpr(FCellRef(BrokenRef))`),
+ * so a valid workbook can never become unloadable after a structural edit.
+ */
+lemma RewriteFormulaStructPreservesDepth(
+  expr: FormulaExpr,
+  op: StructuralOp,
+  maxRows: int,
+  maxCols: int
+)
+  requires formulaRefsInBounds(expr, maxRows, maxCols)
+  requires structuralOpValid(op, maxRows, maxCols)
+  ensures FormulaDepth(rewriteFormulaStruct(expr, op, maxRows, maxCols)) == FormulaDepth(expr)
+  decreases expr
+{
+  match expr {
+    case FLit(_) =>
+    case FCellRef(_) =>
+    case FAdd(l, r) =>
+      RewriteFormulaStructPreservesDepth(l, op, maxRows, maxCols);
+      RewriteFormulaStructPreservesDepth(r, op, maxRows, maxCols);
+    case FGreater(l, r) =>
+      RewriteFormulaStructPreservesDepth(l, op, maxRows, maxCols);
+      RewriteFormulaStructPreservesDepth(r, op, maxRows, maxCols);
+    case FIf(t, y, n) =>
+      RewriteFormulaStructPreservesDepth(t, op, maxRows, maxCols);
+      RewriteFormulaStructPreservesDepth(y, op, maxRows, maxCols);
+      RewriteFormulaStructPreservesDepth(n, op, maxRows, maxCols);
+    case FIfError(e, fb) =>
+      RewriteFormulaStructPreservesDepth(e, op, maxRows, maxCols);
+      RewriteFormulaStructPreservesDepth(fb, op, maxRows, maxCols);
+    case FSum(args) =>
+      var out := rewriteFormulaStruct(expr, op, maxRows, maxCols).args;
+      forall i | 0 <= i < |args|
+        ensures SumArgDepth(out[i]) == SumArgDepth(args[i])
+      {
+        RewriteSumArgStructPreservesDepth(args[i], op, maxRows, maxCols);
       }
-    } else {
-      assert a in args;
-      RewriteFormulaStructPreservesInBounds(a.expr, op, maxRows, maxCols);
-      SumArgsInBoundsCons(SumExpr(rewriteFormulaStruct(a.expr, op, maxRows, maxCols)), rest, maxRows, maxCols);
-    }
+      SumArgsMaxDepthEq(out, args, 0);
+  }
+}
+
+lemma RewriteSumArgStructPreservesDepth(
+  a: SumArg,
+  op: StructuralOp,
+  maxRows: int,
+  maxCols: int
+)
+  requires sumArgInBounds(a, maxRows, maxCols)
+  requires structuralOpValid(op, maxRows, maxCols)
+  ensures SumArgDepth(rewriteSumArgStruct(a, op, maxRows, maxCols)) == SumArgDepth(a)
+  decreases a
+{
+  if a.SumExpr? {
+    RewriteFormulaStructPreservesDepth(a.expr, op, maxRows, maxCols);
   }
 }

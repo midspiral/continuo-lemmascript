@@ -523,6 +523,19 @@ export function rewriteRangeRefStruct(
 // ═══════════════════════════════════════════════════════════════
 
 //@ pure
+export function sumArgInBounds(
+  a: SumArg,
+  maxRows: number,
+  maxCols: number,
+): boolean {
+  //@ verify
+  if (a.tag === "SumRange") {
+    return rangeRefInBounds(a.range, maxRows, maxCols)
+  }
+  return formulaRefsInBounds(a.expr, maxRows, maxCols)
+}
+
+//@ pure
 export function formulaRefsInBounds(
   expr: FormulaExpr,
   maxRows: number,
@@ -559,25 +572,19 @@ export function formulaRefsInBounds(
       formulaRefsInBounds(expr.fallback, maxRows, maxCols)
     )
   }
-  return sumArgsInBounds(expr.args, 0, maxRows, maxCols)
+  return !expr.args.some((a) => !sumArgInBounds(a, maxRows, maxCols))
 }
 
 //@ pure
-function sumArgsInBounds(
-  args: SumArg[],
-  idx: number,
-  maxRows: number,
-  maxCols: number,
+export function sumArgWithinLimit(
+  a: SumArg,
+  maxRangeCells: number,
 ): boolean {
   //@ verify
-  //@ requires 0 <= idx && idx <= args.length
-  if (idx === args.length) return true
-  const a = args[idx]
-  const ok =
-    a.tag === "SumRange"
-      ? rangeRefInBounds(a.range, maxRows, maxCols)
-      : formulaRefsInBounds(a.expr, maxRows, maxCols)
-  return ok && sumArgsInBounds(args, idx + 1, maxRows, maxCols)
+  if (a.tag === "SumRange") {
+    return rangeCellCount(a.range) <= maxRangeCells
+  }
+  return formulaRangesWithinLimit(a.expr, maxRangeCells)
 }
 
 //@ pure
@@ -612,24 +619,32 @@ export function formulaRangesWithinLimit(
       formulaRangesWithinLimit(expr.fallback, maxRangeCells)
     )
   }
-  return sumArgsWithinLimit(expr.args, 0, maxRangeCells)
+  return !expr.args.some((a) => !sumArgWithinLimit(a, maxRangeCells))
 }
 
 //@ pure
-function sumArgsWithinLimit(
-  args: SumArg[],
-  idx: number,
-  maxRangeCells: number,
-): boolean {
+export function fillSumArg(
+  a: SumArg,
+  dRow: number,
+  dCol: number,
+  maxRows: number,
+  maxCols: number,
+): SumArg {
   //@ verify
-  //@ requires 0 <= idx && idx <= args.length
-  if (idx === args.length) return true
-  const a = args[idx]
-  const ok =
-    a.tag === "SumRange"
-      ? rangeCellCount(a.range) <= maxRangeCells
-      : formulaRangesWithinLimit(a.expr, maxRangeCells)
-  return ok && sumArgsWithinLimit(args, idx + 1, maxRangeCells)
+  if (a.tag === "SumRange") {
+    const r = fillRangeRef(a.range, dRow, dCol, maxRows, maxCols)
+    if (r.tag === "ValidRange") {
+      return { tag: "SumRange", range: r.range }
+    }
+    return {
+      tag: "SumExpr",
+      expr: { tag: "FCellRef", target: { tag: "BrokenRef" } },
+    }
+  }
+  return {
+    tag: "SumExpr",
+    expr: fillFormula(a.expr, dRow, dCol, maxRows, maxCols),
+  }
 }
 
 /** Rewrite an entire source formula AST for fill by signed `(dRow, dCol)`. */
@@ -681,41 +696,34 @@ export function fillFormula(
   }
   return {
     tag: "FSum",
-    args: fillSumArgs(expr.args, 0, dRow, dCol, maxRows, maxCols),
+    args: expr.args.map((a) => fillSumArg(a, dRow, dCol, maxRows, maxCols)),
   }
 }
 
 //@ pure
-function fillSumArgs(
-  args: SumArg[],
-  idx: number,
-  dRow: number,
-  dCol: number,
+export function rewriteSumArgStruct(
+  a: SumArg,
+  op: StructuralOp,
   maxRows: number,
   maxCols: number,
-): SumArg[] {
+): SumArg {
   //@ verify
-  //@ requires 0 <= idx && idx <= args.length
-  if (idx === args.length) return []
-  const a = args[idx]
-  const rest = fillSumArgs(args, idx + 1, dRow, dCol, maxRows, maxCols)
+  //@ requires sumArgInBounds(a, maxRows, maxCols)
+  //@ requires structuralOpValid(op, maxRows, maxCols)
   if (a.tag === "SumRange") {
-    const r = fillRangeRef(a.range, dRow, dCol, maxRows, maxCols)
+    const r = rewriteRangeRefStruct(a.range, op, maxRows, maxCols)
     if (r.tag === "ValidRange") {
-      const item: SumArg = { tag: "SumRange", range: r.range }
-      return [item, ...rest]
+      return { tag: "SumRange", range: r.range }
     }
-    const broken: SumArg = {
+    return {
       tag: "SumExpr",
       expr: { tag: "FCellRef", target: { tag: "BrokenRef" } },
     }
-    return [broken, ...rest]
   }
-  const item: SumArg = {
+  return {
     tag: "SumExpr",
-    expr: fillFormula(a.expr, dRow, dCol, maxRows, maxCols),
+    expr: rewriteFormulaStruct(a.expr, op, maxRows, maxCols),
   }
-  return [item, ...rest]
 }
 
 /** Rewrite an entire source formula AST under a structural row/column edit. */
@@ -768,40 +776,6 @@ export function rewriteFormulaStruct(
   }
   return {
     tag: "FSum",
-    args: rewriteSumArgsStruct(expr.args, 0, op, maxRows, maxCols),
+    args: expr.args.map((a) => rewriteSumArgStruct(a, op, maxRows, maxCols)),
   }
-}
-
-//@ pure
-function rewriteSumArgsStruct(
-  args: SumArg[],
-  idx: number,
-  op: StructuralOp,
-  maxRows: number,
-  maxCols: number,
-): SumArg[] {
-  //@ verify
-  //@ requires 0 <= idx && idx <= args.length
-  //@ requires sumArgsInBounds(args, idx, maxRows, maxCols)
-  //@ requires structuralOpValid(op, maxRows, maxCols)
-  if (idx === args.length) return []
-  const a = args[idx]
-  const rest = rewriteSumArgsStruct(args, idx + 1, op, maxRows, maxCols)
-  if (a.tag === "SumRange") {
-    const r = rewriteRangeRefStruct(a.range, op, maxRows, maxCols)
-    if (r.tag === "ValidRange") {
-      const item: SumArg = { tag: "SumRange", range: r.range }
-      return [item, ...rest]
-    }
-    const broken: SumArg = {
-      tag: "SumExpr",
-      expr: { tag: "FCellRef", target: { tag: "BrokenRef" } },
-    }
-    return [broken, ...rest]
-  }
-  const item: SumArg = {
-    tag: "SumExpr",
-    expr: rewriteFormulaStruct(a.expr, op, maxRows, maxCols),
-  }
-  return [item, ...rest]
 }

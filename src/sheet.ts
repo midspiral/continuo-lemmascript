@@ -38,6 +38,7 @@ import {
   fillCellRef,
   fillFormula,
   fillRangeRef,
+  fillSumArg,
   formulaRangesWithinLimit,
   formulaRefsInBounds,
   inBounds,
@@ -55,7 +56,10 @@ import {
   rewriteCellRefStruct,
   rewriteFormulaStruct,
   rewriteRangeRefStruct,
+  rewriteSumArgStruct,
   structuralOpValid,
+  sumArgInBounds,
+  sumArgWithinLimit,
   type AxisSpanTarget,
   type CellCoord,
   type CellRef,
@@ -76,6 +80,7 @@ export {
   fillCellRef,
   fillFormula,
   fillRangeRef,
+  fillSumArg,
   formulaRangesWithinLimit,
   formulaRefsInBounds,
   inBounds,
@@ -93,7 +98,10 @@ export {
   rewriteCellRefStruct,
   rewriteFormulaStruct,
   rewriteRangeRefStruct,
+  rewriteSumArgStruct,
   structuralOpValid,
+  sumArgInBounds,
+  sumArgWithinLimit,
   type AxisSpanTarget,
   type CellCoord,
   type CellRef,
@@ -585,6 +593,52 @@ export function formulaTotalRangeCells(expr: FormulaExpr): number {
   }
 }
 
+/**
+ * Canonical AST depth matching `FormulaDepth` in `proofs/sheet_laws.dfy`.
+ * Leaves (`FLit`, `FCellRef`, `SumRange`) have depth 0; every compound node
+ * (`FAdd`, `FGreater`, `FIf`, `FIfError`, `FSum`) adds 1.
+ * Iterative (stack-safe) even on unbounded untrusted ASTs.
+ */
+export function formulaAstDepth(expr: FormulaExpr): number {
+  const stack: Array<{ expr: FormulaExpr; depth: number }> = [{ expr, depth: 0 }]
+  let maxDepth = 0
+  while (stack.length > 0) {
+    const item = stack.pop()!
+    if (item.depth > maxDepth) maxDepth = item.depth
+    const e = item.expr
+    switch (e.tag) {
+      case "FLit":
+      case "FCellRef":
+        break
+      case "FAdd":
+      case "FGreater":
+        stack.push({ expr: e.right, depth: item.depth + 1 })
+        stack.push({ expr: e.left, depth: item.depth + 1 })
+        break
+      case "FIf":
+        stack.push({ expr: e.no, depth: item.depth + 1 })
+        stack.push({ expr: e.yes, depth: item.depth + 1 })
+        stack.push({ expr: e.test, depth: item.depth + 1 })
+        break
+      case "FIfError":
+        stack.push({ expr: e.fallback, depth: item.depth + 1 })
+        stack.push({ expr: e.tryExpr, depth: item.depth + 1 })
+        break
+      case "FSum":
+        for (let i = 0; i < e.args.length; i++) {
+          const a = e.args[i]
+          if (a.tag === "SumRange") {
+            if (item.depth + 1 > maxDepth) maxDepth = item.depth + 1
+          } else {
+            stack.push({ expr: a.expr, depth: item.depth + 1 })
+          }
+        }
+        break
+    }
+  }
+  return maxDepth
+}
+
 /** Parse a `=...` formula string into a structured `FormulaExpr`. */
 export function parseFormula(
   input: string,
@@ -605,12 +659,17 @@ export function parseFormula(
     if (depth > MAX_FORMULA_DEPTH) {
       return { ok: false, code: "DEPTH_LIMIT_EXCEEDED", message: `Formula exceeds maximum nesting depth (${MAX_FORMULA_DEPTH})` }
     }
-    const leftRes = parseAdditive(depth + 1)
+    const leftRes = parseAdditive(depth)
     if (!leftRes.ok) return leftRes
     let left = leftRes.expr
+    let chain = 0
     while (peek().tag === "GT") {
       next()
-      const rightRes = parseAdditive(depth + 1)
+      chain++
+      if (depth + chain > MAX_FORMULA_DEPTH) {
+        return { ok: false, code: "DEPTH_LIMIT_EXCEEDED", message: `Formula exceeds maximum nesting depth (${MAX_FORMULA_DEPTH})` }
+      }
+      const rightRes = parseAdditive(depth)
       if (!rightRes.ok) return rightRes
       left = { tag: "FGreater", left, right: rightRes.expr }
     }
@@ -621,12 +680,17 @@ export function parseFormula(
     if (depth > MAX_FORMULA_DEPTH) {
       return { ok: false, code: "DEPTH_LIMIT_EXCEEDED", message: `Formula exceeds maximum nesting depth (${MAX_FORMULA_DEPTH})` }
     }
-    const leftRes = parsePrimary(depth + 1)
+    const leftRes = parsePrimary(depth)
     if (!leftRes.ok) return leftRes
     let left = leftRes.expr
+    let chain = 0
     while (peek().tag === "PLUS") {
       next()
-      const rightRes = parsePrimary(depth + 1)
+      chain++
+      if (depth + chain > MAX_FORMULA_DEPTH) {
+        return { ok: false, code: "DEPTH_LIMIT_EXCEEDED", message: `Formula exceeds maximum nesting depth (${MAX_FORMULA_DEPTH})` }
+      }
+      const rightRes = parsePrimary(depth)
       if (!rightRes.ok) return rightRes
       left = { tag: "FAdd", left, right: rightRes.expr }
     }
@@ -714,6 +778,9 @@ export function parseFormula(
         return { ok: true, expr: { tag: "FIfError", tryExpr: a1.expr, fallback: a2.expr } }
       }
       if (tok.name === "SUM") {
+        if (depth + 1 > MAX_FORMULA_DEPTH) {
+          return { ok: false, code: "DEPTH_LIMIT_EXCEEDED", message: `Formula exceeds maximum nesting depth (${MAX_FORMULA_DEPTH})` }
+        }
         if (peek().tag === "RPAREN") {
           return { ok: false, code: "INVALID_ARITY", message: "SUM requires at least 1 argument" }
         }
@@ -768,6 +835,13 @@ export function parseFormula(
   if (!res.ok) return res
   if (peek().tag !== "EOF") {
     return { ok: false, code: "SYNTAX_ERROR", message: `Unexpected trailing input at position ${peek().pos}` }
+  }
+  if (formulaAstDepth(res.expr) > MAX_FORMULA_DEPTH) {
+    return {
+      ok: false,
+      code: "DEPTH_LIMIT_EXCEEDED",
+      message: `Formula exceeds maximum AST depth (${MAX_FORMULA_DEPTH})`,
+    }
   }
   if (
     !formulaRangesWithinLimit(res.expr, bounds.maxRangeCells) ||
@@ -1057,10 +1131,12 @@ export type SheetPlanErrorCode =
   | "GRID_OVERFLOW"
   | "REVISION_OVERFLOW"
   | "ENGINE_REJECTED"
+  | "STALE_PLAN"
 
 export type SheetPlanResult =
   | {
       readonly ok: true
+      readonly baseSheet: SheetModel
       readonly sheet: SheetModel
       readonly changedKeys: readonly CellKey[]
       readonly requiresReset: boolean
@@ -1154,6 +1230,13 @@ function validateFormulaAst(
       return validateFormulaAst(expr.fallback, bounds, depth + 1)
     }
     case "FSum": {
+      if (depth + 1 > MAX_FORMULA_DEPTH) {
+        return {
+          ok: false,
+          code: "DEPTH_LIMIT_EXCEEDED",
+          message: `Formula exceeds maximum nesting depth (${MAX_FORMULA_DEPTH})`,
+        }
+      }
       if (expr.args.length === 0) {
         return { ok: false, code: "INVALID_ARITY", message: "SUM requires at least 1 argument" }
       }
@@ -1267,6 +1350,7 @@ export function planSetCells(sheet: SheetModel, edits: readonly CellEditInput[])
 
   return {
     ok: true,
+    baseSheet: sheet,
     sheet: { bounds, cells: nextCells },
     changedKeys,
     requiresReset: false,
@@ -1358,6 +1442,7 @@ export function planFill(
 
   return {
     ok: true,
+    baseSheet: sheet,
     sheet: { bounds, cells: nextCells },
     changedKeys,
     requiresReset: false,
@@ -1422,6 +1507,7 @@ export function planStructuralEdit(sheet: SheetModel, op: StructuralOp): SheetPl
 
   return {
     ok: true,
+    baseSheet: sheet,
     sheet: { bounds, cells: nextCells },
     changedKeys: Array.from(nextCells.keys()),
     requiresReset: true,
@@ -1488,6 +1574,13 @@ export function compileFullSheet(
  */
 export function applySheetPlan(state: SheetState, plan: SheetPlanResult): SheetApplyResult {
   if (!plan.ok) return plan
+  if (plan.baseSheet !== state.sheet) {
+    return {
+      ok: false,
+      code: "STALE_PLAN",
+      message: "Edit plan was prepared against a different sheet snapshot",
+    }
+  }
 
   if (plan.requiresReset) {
     if (state.engine.revision >= MAX_REVISION) {
@@ -1734,6 +1827,7 @@ function validateFormulaJson(x: unknown, bounds: GridBounds, depth: number): For
       return { tag: "FIfError", tryExpr, fallback }
     }
     case "FSum": {
+      if (depth + 1 > MAX_FORMULA_DEPTH) return null
       if (!Array.isArray(x.args) || x.args.length === 0) return null
       const args: SumArg[] = []
       for (const item of x.args) {

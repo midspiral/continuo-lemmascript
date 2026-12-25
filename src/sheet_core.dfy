@@ -290,8 +290,17 @@ function rewriteRangeRefStruct(range: RangeRef, op: StructuralOp, maxRows: int, 
   }
 }
 
+function sumArgInBounds(a: SumArg, maxRows: int, maxCols: int): bool
+{
+  match a {
+    case SumRange(i_a_range) =>
+      rangeRefInBounds(i_a_range, maxRows, maxCols)
+    case SumExpr(i_a_expr) =>
+      formulaRefsInBounds(i_a_expr, maxRows, maxCols)
+  }
+}
+
 function formulaRefsInBounds(expr: FormulaExpr, maxRows: int, maxCols: int): bool
-  decreases FormulaSize(expr)
 {
   match expr {
     case FLit(i_expr_value) =>
@@ -307,34 +316,42 @@ function formulaRefsInBounds(expr: FormulaExpr, maxRows: int, maxCols: int): boo
     case FIfError(i_expr_tryExpr, i_expr_fallback) =>
       (formulaRefsInBounds(i_expr_tryExpr, maxRows, maxCols) && formulaRefsInBounds(i_expr_fallback, maxRows, maxCols))
     case FSum(i_expr_args) =>
-      sumArgsInBounds(i_expr_args, 0, maxRows, maxCols)
+      !((exists a :: a in i_expr_args && !(sumArgInBounds(a, maxRows, maxCols))))
   }
 }
 
-function sumArgsInBounds(args: seq<SumArg>, idx: int, maxRows: int, maxCols: int): bool
-  requires (0 <= idx)
-  requires (idx <= |args|)
-  decreases SumArgsSize(args, idx)
+function sumArgWithinLimit(a: SumArg, maxRangeCells: int): bool
 {
-  ((idx == |args|) || (var a := args[idx]; (var ok := (if a.SumRange? then rangeRefInBounds(a.range, maxRows, maxCols) else formulaRefsInBounds(a.expr, maxRows, maxCols)); (ok && sumArgsInBounds(args, (idx + 1), maxRows, maxCols)))))
+  match a {
+    case SumRange(i_a_range) =>
+      (rangeCellCount(i_a_range) <= maxRangeCells)
+    case SumExpr(i_a_expr) =>
+      formulaRangesWithinLimit(i_a_expr, maxRangeCells)
+  }
 }
 
 function formulaRangesWithinLimit(expr: FormulaExpr, maxRangeCells: int): bool
-  decreases FormulaSize(expr)
 {
-  ((expr.FLit? || expr.FCellRef?) || (match expr { case FAdd(i_expr_left, i_expr_right) => (formulaRangesWithinLimit(i_expr_left, maxRangeCells) && formulaRangesWithinLimit(i_expr_right, maxRangeCells)) case FGreater(i_expr_left, i_expr_right) => (formulaRangesWithinLimit(i_expr_left, maxRangeCells) && formulaRangesWithinLimit(i_expr_right, maxRangeCells)) case FIf(i_expr_test, i_expr_yes, i_expr_no) => ((formulaRangesWithinLimit(i_expr_test, maxRangeCells) && formulaRangesWithinLimit(i_expr_yes, maxRangeCells)) && formulaRangesWithinLimit(i_expr_no, maxRangeCells)) case FIfError(i_expr_tryExpr, i_expr_fallback) => (formulaRangesWithinLimit(i_expr_tryExpr, maxRangeCells) && formulaRangesWithinLimit(i_expr_fallback, maxRangeCells)) case _ => sumArgsWithinLimit(expr.args, 0, maxRangeCells) }))
+  ((expr.FLit? || expr.FCellRef?) || (match expr { case FAdd(i_expr_left, i_expr_right) => (formulaRangesWithinLimit(i_expr_left, maxRangeCells) && formulaRangesWithinLimit(i_expr_right, maxRangeCells)) case FGreater(i_expr_left, i_expr_right) => (formulaRangesWithinLimit(i_expr_left, maxRangeCells) && formulaRangesWithinLimit(i_expr_right, maxRangeCells)) case FIf(i_expr_test, i_expr_yes, i_expr_no) => ((formulaRangesWithinLimit(i_expr_test, maxRangeCells) && formulaRangesWithinLimit(i_expr_yes, maxRangeCells)) && formulaRangesWithinLimit(i_expr_no, maxRangeCells)) case FIfError(i_expr_tryExpr, i_expr_fallback) => (formulaRangesWithinLimit(i_expr_tryExpr, maxRangeCells) && formulaRangesWithinLimit(i_expr_fallback, maxRangeCells)) case _ => !((exists a :: a in expr.args && !(sumArgWithinLimit(a, maxRangeCells)))) }))
 }
 
-function sumArgsWithinLimit(args: seq<SumArg>, idx: int, maxRangeCells: int): bool
-  requires (0 <= idx)
-  requires (idx <= |args|)
-  decreases SumArgsSize(args, idx)
+function fillSumArg(a: SumArg, dRow: int, dCol: int, maxRows: int, maxCols: int): SumArg
 {
-  ((idx == |args|) || (var a := args[idx]; (var ok := (if a.SumRange? then (rangeCellCount(a.range) <= maxRangeCells) else formulaRangesWithinLimit(a.expr, maxRangeCells)); (ok && sumArgsWithinLimit(args, (idx + 1), maxRangeCells)))))
+  match a {
+    case SumRange(i_a_range) =>
+      var r := fillRangeRef(i_a_range, dRow, dCol, maxRows, maxCols);
+      match r {
+        case ValidRange(i_r_range) =>
+          SumRange(i_r_range)
+        case BrokenRange =>
+          SumExpr(FCellRef(CellRefTarget.BrokenRef))
+      }
+    case SumExpr(i_a_expr) =>
+      SumExpr(fillFormula(i_a_expr, dRow, dCol, maxRows, maxCols))
+  }
 }
 
 function fillFormula(expr: FormulaExpr, dRow: int, dCol: int, maxRows: int, maxCols: int): FormulaExpr
-  decreases FormulaSize(expr)
 {
   match expr {
     case FLit(i_expr_value) =>
@@ -353,41 +370,31 @@ function fillFormula(expr: FormulaExpr, dRow: int, dCol: int, maxRows: int, maxC
     case FIfError(i_expr_tryExpr, i_expr_fallback) =>
       FIfError(fillFormula(i_expr_tryExpr, dRow, dCol, maxRows, maxCols), fillFormula(i_expr_fallback, dRow, dCol, maxRows, maxCols))
     case FSum(i_expr_args) =>
-      FSum(fillSumArgs(i_expr_args, 0, dRow, dCol, maxRows, maxCols))
+      FSum(seq(|i_expr_args|, i_map requires 0 <= i_map < |i_expr_args| => var a := i_expr_args[i_map]; fillSumArg(a, dRow, dCol, maxRows, maxCols)))
   }
 }
 
-function fillSumArgs(args: seq<SumArg>, idx: int, dRow: int, dCol: int, maxRows: int, maxCols: int): seq<SumArg>
-  requires (0 <= idx)
-  requires (idx <= |args|)
-  decreases SumArgsSize(args, idx)
+function rewriteSumArgStruct(a: SumArg, op: StructuralOp, maxRows: int, maxCols: int): SumArg
+  requires sumArgInBounds(a, maxRows, maxCols)
+  requires structuralOpValid(op, maxRows, maxCols)
 {
-  if (idx == |args|) then
-    []
-  else
-    var a := args[idx];
-    var rest := fillSumArgs(args, (idx + 1), dRow, dCol, maxRows, maxCols);
-    match a {
-      case SumRange(i_a_range) =>
-        var r := fillRangeRef(i_a_range, dRow, dCol, maxRows, maxCols);
-        match r {
-          case ValidRange(i_r_range) =>
-            var item_2 := SumRange(i_r_range);
-            ([item_2] + rest)
-          case BrokenRange =>
-            var broken := SumExpr(FCellRef(CellRefTarget.BrokenRef));
-            ([broken] + rest)
-        }
-      case SumExpr(i_a_expr) =>
-        var item := SumExpr(fillFormula(i_a_expr, dRow, dCol, maxRows, maxCols));
-        ([item] + rest)
-    }
+  match a {
+    case SumRange(i_a_range) =>
+      var r := rewriteRangeRefStruct(i_a_range, op, maxRows, maxCols);
+      match r {
+        case ValidRange(i_r_range) =>
+          SumRange(i_r_range)
+        case BrokenRange =>
+          SumExpr(FCellRef(CellRefTarget.BrokenRef))
+      }
+    case SumExpr(i_a_expr) =>
+      SumExpr(rewriteFormulaStruct(i_a_expr, op, maxRows, maxCols))
+  }
 }
 
 function rewriteFormulaStruct(expr: FormulaExpr, op: StructuralOp, maxRows: int, maxCols: int): FormulaExpr
   requires formulaRefsInBounds(expr, maxRows, maxCols)
   requires structuralOpValid(op, maxRows, maxCols)
-  decreases FormulaSize(expr)
 {
   match expr {
     case FLit(i_expr_value) =>
@@ -406,35 +413,6 @@ function rewriteFormulaStruct(expr: FormulaExpr, op: StructuralOp, maxRows: int,
     case FIfError(i_expr_tryExpr, i_expr_fallback) =>
       FIfError(rewriteFormulaStruct(i_expr_tryExpr, op, maxRows, maxCols), rewriteFormulaStruct(i_expr_fallback, op, maxRows, maxCols))
     case FSum(i_expr_args) =>
-      FSum(rewriteSumArgsStruct(i_expr_args, 0, op, maxRows, maxCols))
+      FSum(seq(|i_expr_args|, i_map requires 0 <= i_map < |i_expr_args| => var a := i_expr_args[i_map]; rewriteSumArgStruct(a, op, maxRows, maxCols)))
   }
-}
-
-function rewriteSumArgsStruct(args: seq<SumArg>, idx: int, op: StructuralOp, maxRows: int, maxCols: int): seq<SumArg>
-  requires (0 <= idx)
-  requires (idx <= |args|)
-  requires sumArgsInBounds(args, idx, maxRows, maxCols)
-  requires structuralOpValid(op, maxRows, maxCols)
-  decreases SumArgsSize(args, idx)
-{
-  if (idx == |args|) then
-    []
-  else
-    var a := args[idx];
-    var rest := rewriteSumArgsStruct(args, (idx + 1), op, maxRows, maxCols);
-    match a {
-      case SumRange(i_a_range) =>
-        var r := rewriteRangeRefStruct(i_a_range, op, maxRows, maxCols);
-        match r {
-          case ValidRange(i_r_range) =>
-            var item_2 := SumRange(i_r_range);
-            ([item_2] + rest)
-          case BrokenRange =>
-            var broken := SumExpr(FCellRef(CellRefTarget.BrokenRef));
-            ([broken] + rest)
-        }
-      case SumExpr(i_a_expr) =>
-        var item := SumExpr(rewriteFormulaStruct(i_a_expr, op, maxRows, maxCols));
-        ([item] + rest)
-    }
 }
