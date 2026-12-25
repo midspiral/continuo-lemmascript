@@ -74,3 +74,7 @@ export function ifExpr(test: Expr, yes: Expr, no: Expr): Expr {
 export function ifError(tryExpr: Expr, fallback: Expr): Expr {
   return { tag: "IfError", tryExpr, fallback }
 }
+
+export function blankToZero(inner: Expr): Expr {
+  return { tag: "BlankToZero", inner }
+}

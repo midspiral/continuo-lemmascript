@@ -43,6 +43,7 @@ export type Expr =
   | { tag: "Greater"; left: Expr; right: Expr }
   | { tag: "If"; test: Expr; yes: Expr; no: Expr }
   | { tag: "IfError"; tryExpr: Expr; fallback: Expr }
+  | { tag: "BlankToZero"; inner: Expr }
 
 export interface Definition {
   readonly expr: Expr
@@ -127,6 +128,7 @@ type RetryFrame =
   | { tag: "GreaterFinish"; leftVal: number }
   | { tag: "IfBranch"; yes: Expr; no: Expr }
   | { tag: "IfErrorFallback"; fallback: Expr }
+  | { tag: "RetryBlankToZero" }
 
 type IncFrame =
   | { tag: "ValidateDep"; parentId: NodeId; existing: Memo; idx: number }
@@ -144,6 +146,7 @@ type IncFrame =
   | { tag: "IncGreaterFinish"; leftVal: number }
   | { tag: "IncIfBranch"; yes: Expr; no: Expr }
   | { tag: "IncIfErrorFallback"; fallback: Expr }
+  | { tag: "IncBlankToZero" }
 
 type IncRunResult =
   | { tag: "Ok"; memo: Memo; memos: ReadonlyMap<NodeId, Memo>; stats: ReadStats }
@@ -232,7 +235,10 @@ export function exprNumsSafe(expr: Expr): boolean {
   if (expr.tag === "If") {
     return exprNumsSafe(expr.test) && exprNumsSafe(expr.yes) && exprNumsSafe(expr.no)
   }
-  return exprNumsSafe(expr.tryExpr) && exprNumsSafe(expr.fallback)
+  if (expr.tag === "IfError") {
+    return exprNumsSafe(expr.tryExpr) && exprNumsSafe(expr.fallback)
+  }
+  return exprNumsSafe(expr.inner)
 }
 
 //@ pure
@@ -253,7 +259,10 @@ export function exprRefsDefined(expr: Expr, program: ReadonlyMap<NodeId, Definit
       exprRefsDefined(expr.no, program)
     )
   }
-  return exprRefsDefined(expr.tryExpr, program) && exprRefsDefined(expr.fallback, program)
+  if (expr.tag === "IfError") {
+    return exprRefsDefined(expr.tryExpr, program) && exprRefsDefined(expr.fallback, program)
+  }
+  return exprRefsDefined(expr.inner, program)
 }
 
 //@ pure
@@ -413,14 +422,23 @@ export function evalExprRef(
       : evalExprRef(remaining, expr.no, program, active)
     return { outcome: branch.outcome, reads: [...t.reads, ...branch.reads] }
   }
-  // IfError: catches ordinary Err only; strictly propagates Cycle
-  const first = evalExprRef(remaining, expr.tryExpr, program, active)
-  if (first.outcome.tag === "Cycle") return first
-  if (first.outcome.value.tag === "Err") {
-    const fb = evalExprRef(remaining, expr.fallback, program, active)
-    return { outcome: fb.outcome, reads: [...first.reads, ...fb.reads] }
+  if (expr.tag === "IfError") {
+    // IfError: catches ordinary Err only; strictly propagates Cycle
+    const first = evalExprRef(remaining, expr.tryExpr, program, active)
+    if (first.outcome.tag === "Cycle") return first
+    if (first.outcome.value.tag === "Err") {
+      const fb = evalExprRef(remaining, expr.fallback, program, active)
+      return { outcome: fb.outcome, reads: [...first.reads, ...fb.reads] }
+    }
+    return first
   }
-  return first
+  // BlankToZero: coerces Empty -> Num(0); propagates Cycle, Err, and non-numeric values unchanged
+  const inner = evalExprRef(remaining, expr.inner, program, active)
+  if (inner.outcome.tag === "Cycle") return inner
+  if (inner.outcome.value.tag === "Empty") {
+    return { outcome: { tag: "Value", value: { tag: "Num", value: 0 } }, reads: inner.reads }
+  }
+  return inner
 }
 
 //@ pure
@@ -889,21 +907,36 @@ function evalExprInc(
       stats: addStats(t.stats, branch.stats),
     }
   }
-  // IfError: catches ordinary Err only; Abort propagates
-  const first = evalExprInc(rank, expr.tryExpr, program, rev, staged, active)
-  if (first.tag === "Abort") return { tag: "Abort" }
-  if (first.value.tag === "Err") {
-    const fb = evalExprInc(rank, expr.fallback, program, rev, first.staged, active)
-    if (fb.tag === "Abort") return { tag: "Abort" }
+  if (expr.tag === "IfError") {
+    // IfError: catches ordinary Err only; Abort propagates
+    const first = evalExprInc(rank, expr.tryExpr, program, rev, staged, active)
+    if (first.tag === "Abort") return { tag: "Abort" }
+    if (first.value.tag === "Err") {
+      const fb = evalExprInc(rank, expr.fallback, program, rev, first.staged, active)
+      if (fb.tag === "Abort") return { tag: "Abort" }
+      return {
+        tag: "Ok",
+        value: fb.value,
+        reads: [...first.reads, ...fb.reads],
+        staged: fb.staged,
+        stats: addStats(first.stats, fb.stats),
+      }
+    }
+    return first
+  }
+  // BlankToZero: coerces Empty -> Num(0); propagates Abort, Err, and other values unchanged
+  const inner = evalExprInc(rank, expr.inner, program, rev, staged, active)
+  if (inner.tag === "Abort") return { tag: "Abort" }
+  if (inner.value.tag === "Empty") {
     return {
       tag: "Ok",
-      value: fb.value,
-      reads: [...first.reads, ...fb.reads],
-      staged: fb.staged,
-      stats: addStats(first.stats, fb.stats),
+      value: { tag: "Num", value: 0 },
+      reads: inner.reads,
+      staged: inner.staged,
+      stats: inner.stats,
     }
   }
-  return first
+  return inner
 }
 
 //@ pure
@@ -967,9 +1000,11 @@ export function exprNumsSafeFast(expr: Expr): boolean {
       stack.push(cur.no)
       stack.push(cur.yes)
       stack.push(cur.test)
-    } else {
+    } else if (cur.tag === "IfError") {
       stack.push(cur.fallback)
       stack.push(cur.tryExpr)
+    } else {
+      stack.push(cur.inner)
     }
   }
   return true
@@ -1004,9 +1039,11 @@ export function exprRefsDefinedFast(
       stack.push(cur.no)
       stack.push(cur.yes)
       stack.push(cur.test)
-    } else {
+    } else if (cur.tag === "IfError") {
       stack.push(cur.fallback)
       stack.push(cur.tryExpr)
+    } else {
+      stack.push(cur.inner)
     }
   }
   return true
@@ -1171,10 +1208,14 @@ export function evalFromScratchFast(
         const nf: RetryFrame = { tag: "IfBranch", yes: curExpr.yes, no: curExpr.no }
         frames.push(nf)
         curExpr = curExpr.test
-      } else {
+      } else if (curExpr.tag === "IfError") {
         const nf: RetryFrame = { tag: "IfErrorFallback", fallback: curExpr.fallback }
         frames.push(nf)
         curExpr = curExpr.tryExpr
+      } else {
+        const nf: RetryFrame = { tag: "RetryBlankToZero" }
+        frames.push(nf)
+        curExpr = curExpr.inner
       }
     } else {
       const f = frames.pop()
@@ -1233,11 +1274,16 @@ export function evalFromScratchFast(
           curExpr = curVal.value ? f.yes : f.no
           modeEval = true
         }
-      } else {
+      } else if (f.tag === "IfErrorFallback") {
         // IfErrorFallback: catches ordinary Err only
         if (curVal.tag === "Err") {
           curExpr = f.fallback
           modeEval = true
+        }
+      } else {
+        // RetryBlankToZero: Empty -> Num(0)
+        if (curVal.tag === "Empty") {
+          curVal = { tag: "Num", value: 0 }
         }
       }
     }
@@ -1445,10 +1491,14 @@ function readNodeIncFast(
         const nf: IncFrame = { tag: "IncIfBranch", yes: curExpr.yes, no: curExpr.no }
         frames.push(nf)
         curExpr = curExpr.test
-      } else {
+      } else if (curExpr.tag === "IfError") {
         const nf: IncFrame = { tag: "IncIfErrorFallback", fallback: curExpr.fallback }
         frames.push(nf)
         curExpr = curExpr.tryExpr
+      } else {
+        const nf: IncFrame = { tag: "IncBlankToZero" }
+        frames.push(nf)
+        curExpr = curExpr.inner
       }
     } else {
       // ReturnVal(curVal)
@@ -1522,6 +1572,10 @@ function readNodeIncFast(
         if (curVal.tag === "Err") {
           curExpr = f.fallback
           mode = 2
+        }
+      } else if (f.tag === "IncBlankToZero") {
+        if (curVal.tag === "Empty") {
+          curVal = { tag: "Num", value: 0 }
         }
       } else {
         return { tag: "Abort", peakFrames }

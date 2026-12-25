@@ -1,5 +1,6 @@
 {
   "proof-files": {
-    "src/continuo.ts": ["proofs/continuo_laws.dfy"]
+    "src/continuo.ts": ["proofs/continuo_laws.dfy"],
+    "src/sheet_core.ts": ["proofs/sheet_laws.dfy"]
   }
 }

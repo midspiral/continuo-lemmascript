@@ -6,6 +6,7 @@ import {
   add,
   applyBatch,
   applyBatchFast,
+  blankToZero,
   clearCache,
   createEngine,
   evalFromScratch,
@@ -74,6 +75,7 @@ function genExpr(rng: () => number, nodeIds: NodeId[], depth: number): Expr {
       genExpr(rng, nodeIds, depth - 1),
     )
   }
+  if (roll === 8) return blankToZero(genExpr(rng, nodeIds, depth - 1))
   return ifError(genExpr(rng, nodeIds, depth - 1), genExpr(rng, nodeIds, depth - 1))
 }
 

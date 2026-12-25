@@ -6,6 +6,7 @@ import {
   MIN_SAFE_INT,
   add,
   applyBatch,
+  blankToZero,
   boolVal,
   clearCache,
   createEngine,
@@ -128,6 +129,14 @@ function oracleEvalExpr(
         return { outcome: fb.outcome, reads: [...first.reads, ...fb.reads] }
       }
       return first
+    }
+    case "BlankToZero": {
+      const inner = oracleEvalExpr(expr.inner, program, active)
+      if (inner.outcome.tag === "Cycle") return inner
+      if (inner.outcome.value.tag === "Empty") {
+        return { outcome: { tag: "Value", value: { tag: "Num", value: 0 } }, reads: inner.reads }
+      }
+      return inner
     }
   }
 }
@@ -656,6 +665,7 @@ function genExpr(rng: () => number, nodeIds: NodeId[], depth: number): Expr {
       genExpr(rng, nodeIds, depth - 1),
     )
   }
+  if (roll === 9) return blankToZero(genExpr(rng, nodeIds, depth - 1))
   return ifError(genExpr(rng, nodeIds, depth - 1), genExpr(rng, nodeIds, depth - 1))
 }
 

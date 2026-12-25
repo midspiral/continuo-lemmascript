@@ -172,6 +172,13 @@ ghost function EvalExprReplay(
           else
             ROk(fv, pos1)
       }
+    case BlankToZero(inner) =>
+      var r := EvalExprReplay(inner, deps, readVals, pos);
+      match r {
+        case RFail => RFail
+        case ROk(v, pos1) =>
+          if v.Empty? then ROk(Num(0), pos1) else ROk(v, pos1)
+      }
   }
 }
 
@@ -266,6 +273,8 @@ lemma {:isolate_assertions} EvalExprReplayShift(
         SeqSliceSub(vals1, vals2, pos1, pos2, total, k1, k1 + k2);
         EvalExprReplayShift(fallback, deps1, vals1, f1.endPos, deps2, vals2, pos2 + k1);
       }
+    case BlankToZero(inner) =>
+      EvalExprReplayShift(inner, deps1, vals1, pos1, deps2, vals2, pos2);
   }
 }
 
@@ -415,6 +424,8 @@ lemma {:isolate_assertions} EvalExprRefExtraRemaining(
       if !first.outcome.Cycle? && first.outcome.value.Err? {
         EvalExprRefExtraRemaining(rem1, rem2, fallback, program, active);
       }
+    case BlankToZero(inner) =>
+      EvalExprRefExtraRemaining(rem1, rem2, inner, program, active);
   }
 }
 
@@ -499,6 +510,21 @@ lemma {:fuel evalExprRef, 1, 2} MonoIfErrorCase(
 {
 }
 
+lemma {:fuel evalExprRef, 1, 2} MonoBlankToZeroCase(
+  rem1: int, rem2: int, inner: Expr,
+  program: map<NodeId, Definition>, active1: set<NodeId>, active2: set<NodeId>
+)
+  requires rem1 >= 0 && rem2 >= 0
+  requires evalExprRef(rem1, BlankToZero(inner), program, active1).outcome.Value?
+  requires var i1 := evalExprRef(rem1, inner, program, active1);
+    var i2 := evalExprRef(rem2, inner, program, active2);
+    i1.outcome.Value? && (i2.outcome.Cycle? || i2 == i1)
+  ensures var r1 := evalExprRef(rem1, BlankToZero(inner), program, active1);
+    var r2 := evalExprRef(rem2, BlankToZero(inner), program, active2);
+    r2.outcome.Cycle? || (r2.outcome == r1.outcome && r2.reads_ == r1.reads_)
+{
+}
+
 lemma {:fuel evalExprRef, 1, 2} EvalExprRefAddValueSub(
   rem: int, left: Expr, right: Expr, program: map<NodeId, Definition>, active: set<NodeId>
 )
@@ -544,6 +570,15 @@ lemma {:fuel evalExprRef, 1, 2} EvalExprRefIfErrorValueSub(
     f.outcome.Value? &&
     (f.outcome.value.Err? ==>
       evalExprRef(rem, fallback, program, active).outcome.Value?)
+{
+}
+
+lemma {:fuel evalExprRef, 1, 2} EvalExprRefBlankToZeroValueSub(
+  rem: int, inner: Expr, program: map<NodeId, Definition>, active: set<NodeId>
+)
+  requires rem >= 0
+  requires evalExprRef(rem, BlankToZero(inner), program, active).outcome.Value?
+  ensures evalExprRef(rem, inner, program, active).outcome.Value?
 {
 }
 
@@ -1364,6 +1399,16 @@ lemma {:isolate_assertions} EvalExprIncSound(
       ReplayCombineIfError(tryExpr, fallback, first.reads_, fVals, first.value, fb.reads_, fbVals, fb.value);
       CombineStagedReadVals(rev, first.staged, fb.staged, first.reads_, fVals, fb.reads_, fbVals);
       assert |allVals| == |allDeps| && ReplayMatches(expr, allDeps, allVals, fb.value);
+    case BlankToZero(inner) =>
+      EvalExprIncSound(rank, inner, program, rev, staged, active);
+      var r := evalExprInc(rank, inner, program, rev, staged, active);
+      if r.Abort? { return; }
+      var iVals :| |iVals| == |r.reads_| &&
+        ReplayMatches(inner, r.reads_, iVals, r.value) &&
+        (forall j :: 0 <= j < |r.reads_| ==>
+          r.staged[r.reads_[j]].verifiedAt == rev && r.staged[r.reads_[j]].value == iVals[j]);
+      var outV := if r.value.Empty? then Num(0) else r.value;
+      assert ReplayMatches(expr, r.reads_, iVals, outV);
   }
 }
 
@@ -1496,6 +1541,8 @@ lemma EvalExprIncPreservesActive(
       if first.Ok? && first.value.Err? {
         EvalExprIncPreservesActive(rank, fallback, program, rev, first.staged, active, target);
       }
+    case BlankToZero(inner) =>
+      EvalExprIncPreservesActive(rank, inner, program, rev, staged, active, target);
   }
 }
 
@@ -1527,6 +1574,8 @@ lemma ExprRefsDefinedMonotone(
     case IfError(e, fb) =>
       ExprRefsDefinedMonotone(e, p1, p2);
       ExprRefsDefinedMonotone(fb, p1, p2);
+    case BlankToZero(inner) =>
+      ExprRefsDefinedMonotone(inner, p1, p2);
   }
 }
 
@@ -1827,6 +1876,7 @@ ghost function ExprSize(e: Expr): nat
     case Greater(l, r) => 1 + ExprSize(l) + ExprSize(r)
     case If(t, y, n) => 1 + ExprSize(t) + ExprSize(y) + ExprSize(n)
     case IfError(e1, fb) => 1 + ExprSize(e1) + ExprSize(fb)
+    case BlankToZero(inner) => 1 + ExprSize(inner)
   }
 }
 
@@ -1982,6 +2032,10 @@ lemma {:fuel evalExprRef, 0, 0} ActiveSubsetMonotonicityAny(
         ActiveSubsetMonotonicityAny(fallback, program, active1, active2);
       }
       MonoIfErrorCase(rem1, rem2, tryExpr, fallback, program, active1, active2);
+    case BlankToZero(inner) =>
+      EvalExprRefBlankToZeroValueSub(rem1, inner, program, active1);
+      ActiveSubsetMonotonicityAny(inner, program, active1, active2);
+      MonoBlankToZeroCase(rem1, rem2, inner, program, active1, active2);
   }
 }
 
@@ -2159,6 +2213,24 @@ lemma {:fuel evalExprRef, 1, 2} ReplayUnderActiveIfError(
   }
 }
 
+lemma {:fuel evalExprRef, 1, 2} ReplayUnderActiveBlankToZero(
+  rem: int, inner: Expr, deps: seq<NodeId>, readVals: seq<Value>, pos: int,
+  program: map<NodeId, Definition>, active: set<NodeId>
+)
+  requires rem >= 0 && |deps| == |readVals| && 0 <= pos <= |deps|
+  requires EvalExprReplay(BlankToZero(inner), deps, readVals, pos).ROk?
+  requires var r := EvalExprReplay(inner, deps, readVals, pos);
+    var res := evalExprRef(rem, inner, program, active);
+    r.ROk? &&
+    (res.outcome.Cycle? || (res.outcome == Outcome.Value(r.val) && res.reads_ == deps[pos..r.endPos])) &&
+    ((exists j :: pos <= j < r.endPos && deps[j] in active) ==> res.outcome.Cycle?)
+  ensures var r := EvalExprReplay(BlankToZero(inner), deps, readVals, pos);
+    var res := evalExprRef(rem, BlankToZero(inner), program, active);
+    (res.outcome.Cycle? || (res.outcome == Outcome.Value(r.val) && res.reads_ == deps[pos..r.endPos])) &&
+    ((exists j :: pos <= j < r.endPos && deps[j] in active) ==> res.outcome.Cycle?)
+{
+}
+
 lemma {:fuel evalExprRef, 0, 0} ReplayStepUnderActiveAny(
   expr: Expr,
   deps: seq<NodeId>,
@@ -2215,6 +2287,9 @@ lemma {:fuel evalExprRef, 0, 0} ReplayStepUnderActiveAny(
         ReplayStepUnderActiveAny(fallback, deps, readVals, first.endPos, program, active);
       }
       ReplayUnderActiveIfError(rem, tryExpr, fallback, deps, readVals, pos, program, active);
+    case BlankToZero(inner) =>
+      ReplayStepUnderActiveAny(inner, deps, readVals, pos, program, active);
+      ReplayUnderActiveBlankToZero(rem, inner, deps, readVals, pos, program, active);
   }
 }
 
@@ -2291,6 +2366,10 @@ lemma {:isolate_assertions} EvalExprRefCannotEnterCycleNodeAny(
       if f1.outcome.value.Err? {
         EvalExprRefCannotEnterCycleNodeAny(fallback, program, active, u, d);
       }
+    case BlankToZero(inner) =>
+      var i1 := evalExprRef(rem1, inner, program, active);
+      assert i1.outcome.Value?;
+      EvalExprRefCannotEnterCycleNodeAny(inner, program, active, u, d);
   }
 }
 
@@ -2418,6 +2497,21 @@ lemma {:fuel evalExprRef, 1, 2} ReplayExactIfError(
   }
 }
 
+lemma {:fuel evalExprRef, 1, 2} ReplayExactBlankToZero(
+  rem: int, inner: Expr, deps: seq<NodeId>, readVals: seq<Value>, pos: int,
+  program: map<NodeId, Definition>, active: set<NodeId>
+)
+  requires rem >= 0 && |deps| == |readVals| && 0 <= pos <= |deps|
+  requires EvalExprReplay(BlankToZero(inner), deps, readVals, pos).ROk?
+  requires var r := EvalExprReplay(inner, deps, readVals, pos);
+    var res := evalExprRef(rem, inner, program, active);
+    r.ROk? && res.outcome == Outcome.Value(r.val) && res.reads_ == deps[pos..r.endPos]
+  ensures var r := EvalExprReplay(BlankToZero(inner), deps, readVals, pos);
+    var res := evalExprRef(rem, BlankToZero(inner), program, active);
+    res.outcome == Outcome.Value(r.val) && res.reads_ == deps[pos..r.endPos]
+{
+}
+
 lemma {:fuel evalExprRef, 0, 0} ReplayExecutesExactChildrenAny(
   expr: Expr,
   deps: seq<NodeId>,
@@ -2479,6 +2573,9 @@ lemma {:fuel evalExprRef, 0, 0} ReplayExecutesExactChildrenAny(
         ReplayExecutesExactChildrenAny(fallback, deps, readVals, first.endPos, program, active);
       }
       ReplayExactIfError(rem, tryExpr, fallback, deps, readVals, pos, program, active);
+    case BlankToZero(inner) =>
+      ReplayExecutesExactChildrenAny(inner, deps, readVals, pos, program, active);
+      ReplayExactBlankToZero(rem, inner, deps, readVals, pos, program, active);
   }
 }
 
@@ -2636,6 +2733,11 @@ ghost function EvalExprRetryShared(
         EvalExprRetryShared(rem, fallback, program, active, first.1)
       else
         first
+    case BlankToZero(inner) =>
+      var r := EvalExprRetryShared(rem, inner, program, active, shared);
+      if r.0.Cycle? then r
+      else if r.0.value.Empty? then (Outcome.Value(Num(0)), r.1)
+      else r
   }
 }
 
@@ -2811,6 +2913,17 @@ lemma {:isolate_assertions} EvalExprRetrySharedSound(
       var allVals := fVals + fbVals;
       assert ReplayMatches(expr, allDeps, allVals, fb.0.value);
       assert forall j :: 0 <= j < |allDeps| ==> evalFromScratch(program, allDeps[j]) == Outcome.Value(allVals[j]);
+    case BlankToZero(inner) =>
+      EvalExprRetrySharedSound(inner, program, active, shared);
+      var r := EvalExprRetryShared(rem, inner, program, active, shared);
+      if evalExprRef(rem, expr, program, active).outcome.Value? {
+        EvalExprRefBlankToZeroValueSub(rem, inner, program, active);
+      }
+      if r.0.Cycle? { return; }
+      var iDeps, iVals :| ReplayMatches(inner, iDeps, iVals, r.0.value) &&
+        (forall j :: 0 <= j < |iDeps| ==> evalFromScratch(program, iDeps[j]) == Outcome.Value(iVals[j]));
+      var outV := if r.0.value.Empty? then Num(0) else r.0.value;
+      assert ReplayMatches(expr, iDeps, iVals, outV);
   }
 }
 
@@ -2979,6 +3092,10 @@ ghost function RetryExprSteps(
       else if !f.0.value.Err? then 1 + fs + 1
       else
         1 + fs + 1 + RetryExprSteps(rem, fallback, program, active, f.1)
+    case BlankToZero(inner) =>
+      var r := EvalExprRetryShared(rem, inner, program, active, shared);
+      var rs := RetryExprSteps(rem, inner, program, active, shared);
+      1 + rs + (if r.0.Value? then 1 else 0)
   }
 }
 
@@ -3070,6 +3187,9 @@ ghost function ApplyRetryFrames(
             ApplyRetryFrames(rest, fb.0.value, program, active, fb.1)
         else
           ApplyRetryFrames(rest, val, program, active, shared)
+      case RetryBlankToZero =>
+        var outV := if val.Empty? then Num(0) else val;
+        ApplyRetryFrames(rest, outV, program, active, shared)
     }
 }
 
@@ -3166,6 +3286,9 @@ ghost function RetryFramesSteps(
             1 + fbs + RetryFramesSteps(rest, fb.0.value, program, active, fb.1)
         else
           1 + RetryFramesSteps(rest, val, program, active, shared)
+      case RetryBlankToZero =>
+        var outV := if val.Empty? then Num(0) else val;
+        1 + RetryFramesSteps(rest, outV, program, active, shared)
     }
 }
 
@@ -3226,7 +3349,7 @@ lemma StepRetryInit(program: map<NodeId, Definition>, root: NodeId, curVal: Valu
 
 // ── Overlay Merge Helper ─────────────────────────────────────────────────────
 
-ghost function MergeMemoMaps(
+opaque ghost function MergeMemoMaps(
   base: map<NodeId, Memo>,
   overlay: map<NodeId, Memo>
 ): map<NodeId, Memo>
@@ -3237,6 +3360,7 @@ ghost function MergeMemoMaps(
 lemma MergeMemoMapsEmpty(base: map<NodeId, Memo>)
   ensures MergeMemoMaps(base, map[]) == base
 {
+  reveal MergeMemoMaps();
 }
 
 lemma MergeMemoMapsUpdate(
@@ -3247,6 +3371,19 @@ lemma MergeMemoMapsUpdate(
 )
   ensures MergeMemoMaps(base, overlay[k := m]) == MergeMemoMaps(base, overlay)[k := m]
 {
+  reveal MergeMemoMaps();
+}
+
+lemma MergeMemoMapsLookup(
+  base: map<NodeId, Memo>,
+  overlay: map<NodeId, Memo>,
+  k: NodeId
+)
+  ensures k in MergeMemoMaps(base, overlay) <==> (k in overlay || k in base)
+  ensures k in overlay ==> MergeMemoMaps(base, overlay)[k] == overlay[k]
+  ensures k !in overlay && k in base ==> MergeMemoMaps(base, overlay)[k] == base[k]
+{
+  reveal MergeMemoMaps();
 }
 
 // ── 11. Explicit-Stack Incremental Refinement (`readNodeIncFast` == `readNodeInc`)
@@ -3354,6 +3491,8 @@ lemma EvalExprIncStatsNormal(
       if first.Ok? && first.value.Err? {
         EvalExprIncStatsNormal(rank, fallback, program, rev, first.staged, active);
       }
+    case BlankToZero(inner) =>
+      EvalExprIncStatsNormal(rank, inner, program, rev, staged, active);
   }
 }
 
@@ -3422,11 +3561,12 @@ ghost predicate IncFramesWellTyped(
         case IncGreaterFinish(_) => IncFramesWellTyped(rest, false, program)
         case IncIfBranch(_, _) => IncFramesWellTyped(rest, false, program)
         case IncIfErrorFallback(_) => IncFramesWellTyped(rest, false, program)
+        case IncBlankToZero => IncFramesWellTyped(rest, false, program)
         case _ => false
       }
 }
 
-ghost predicate IncFramesValid(
+opaque ghost predicate IncFramesValid(
   frames: seq<IncFrame>,
   active: set<NodeId>,
   expectMemo: bool,
@@ -3438,6 +3578,30 @@ ghost predicate IncFramesValid(
   active == IncFramesActive(frames) &&
   IncFramesNoDup(frames) &&
   IncFramesWellTyped(frames, expectMemo, program)
+}
+
+lemma IncFramesMode1Top(
+  frames: seq<IncFrame>,
+  active: set<NodeId>,
+  program: map<NodeId, Definition>
+)
+  requires IncFramesValid(frames, active, true, program)
+  requires |frames| > 0
+  ensures frames[|frames| - 1].ValidateDep? || frames[|frames| - 1].IncRefDone?
+{
+  reveal IncFramesValid();
+}
+
+lemma IncFramesMode3Top(
+  frames: seq<IncFrame>,
+  active: set<NodeId>,
+  program: map<NodeId, Definition>
+)
+  requires IncFramesValid(frames, active, false, program)
+  ensures |frames| > 0
+  ensures !frames[|frames| - 1].ValidateDep? && !frames[|frames| - 1].IncRefDone?
+{
+  reveal IncFramesValid();
 }
 
 lemma IncFramesPushNonOwner(
@@ -3453,6 +3617,7 @@ lemma IncFramesPushNonOwner(
   requires IncFramesWellTyped(frames + [f], expectAfter, program)
   ensures IncFramesValid(frames + [f], active, expectAfter, program)
 {
+  reveal IncFramesValid();
   assert (frames + [f])[..|frames|] == frames;
 }
 
@@ -3471,6 +3636,7 @@ lemma IncFramesPushOwner(
   requires IncFramesWellTyped(frames + [f], expectAfter, program)
   ensures IncFramesValid(frames + [f], active + {ownerId}, expectAfter, program)
 {
+  reveal IncFramesValid();
   SetSubsetStrictCard(active, program.Keys, ownerId);
   assert (frames + [f])[..|frames|] == frames;
 }
@@ -3490,6 +3656,7 @@ lemma IncFramesPopOwner(
   ensures ownerId in active
   ensures IncFramesValid(frames[..|frames| - 1], active - {ownerId}, expectAfter, program)
 {
+  reveal IncFramesValid();
   var rest := frames[..|frames| - 1];
   assert ownerId !in IncFramesActive(rest);
   assert (IncFramesActive(rest) + {ownerId}) - {ownerId} == IncFramesActive(rest);
@@ -3509,6 +3676,7 @@ lemma IncFramesPopNonOwner(
   requires IncFramesWellTyped(frames[..|frames| - 1], expectAfter, program)
   ensures IncFramesValid(frames[..|frames| - 1], active, expectAfter, program)
 {
+  reveal IncFramesValid();
 }
 
 lemma IncFramesReplaceOwner(
@@ -3527,6 +3695,7 @@ lemma IncFramesReplaceOwner(
   requires IncFramesWellTyped(frames[..|frames| - 1] + [fNew], expectAfter, program)
   ensures IncFramesValid(frames[..|frames| - 1] + [fNew], active, expectAfter, program)
 {
+  reveal IncFramesValid();
   var rest := frames[..|frames| - 1];
   assert (rest + [fNew])[..|rest|] == rest;
 }
@@ -3670,6 +3839,10 @@ ghost function EvalExprIncSteps(
           else
             1 + fs + 1 + EvalExprIncSteps(rank, fallback, program, rev, fStaged, active)
       }
+    case BlankToZero(inner) =>
+      var r := evalExprInc(rank, inner, program, rev, staged, active);
+      var rs := EvalExprIncSteps(rank, inner, program, rev, staged, active);
+      1 + rs + (if r.Ok? then 1 else 0)
   }
 }
 
@@ -3688,6 +3861,7 @@ ghost function ApplyIncFramesMemo(
   requires accStats.peakFrames == 0 && !accStats.retried
   decreases |frames|, 1
 {
+  reveal IncFramesValid();
   if |frames| == 0 then
     NodeIncResult.Ok(memo, staged, accStats)
   else
@@ -3757,6 +3931,7 @@ ghost function ApplyIncFramesVal(
   requires accStats.peakFrames == 0 && !accStats.retried
   decreases |frames|, 1
 {
+  reveal IncFramesValid();
   var f := frames[|frames| - 1];
   var rest := frames[..|frames| - 1];
   var exprRank := 2 * (|program| - |active|) + 1;
@@ -3838,6 +4013,9 @@ ghost function ApplyIncFramesVal(
         }
       else
         ApplyIncFramesVal(rest, val, accReads, staged, accStats, program, rev, active)
+    case IncBlankToZero =>
+      var outV := if val.Empty? then Num(0) else val;
+      ApplyIncFramesVal(rest, outV, accReads, staged, accStats, program, rev, active)
   }
 }
 
@@ -3853,6 +4031,7 @@ ghost function ApplyIncFramesMemoSteps(
   ensures ApplyIncFramesMemoSteps(frames, memo, staged, program, rev, active) >= 1
   decreases |frames|, 1
 {
+  reveal IncFramesValid();
   if |frames| == 0 then
     1
   else
@@ -3923,6 +4102,7 @@ ghost function ApplyIncFramesValSteps(
   ensures ApplyIncFramesValSteps(frames, val, accReads, staged, program, rev, active) >= 1
   decreases |frames|, 1
 {
+  reveal IncFramesValid();
   var f := frames[|frames| - 1];
   var rest := frames[..|frames| - 1];
   var exprRank := 2 * (|program| - |active|) + 1;
@@ -4007,6 +4187,9 @@ ghost function ApplyIncFramesValSteps(
         }
       else
         1 + ApplyIncFramesValSteps(rest, val, accReads, staged, program, rev, active)
+    case IncBlankToZero =>
+      var outV := if val.Empty? then Num(0) else val;
+      1 + ApplyIncFramesValSteps(rest, outV, accReads, staged, program, rev, active)
   }
 }
 
@@ -4028,6 +4211,7 @@ opaque ghost function EvalIncState(
   requires IncFramesValid(frames, active, mode == 0 || mode == 1, program)
   requires accStats.peakFrames == 0 && !accStats.retried
 {
+  reveal IncFramesValid();
   if mode == 0 then
     var r := readNodeInc(2 * (|program| - |active|), curNodeId, program, rev, staged, active);
     match r {
@@ -4064,6 +4248,7 @@ opaque ghost function IncStateSteps(
   requires 0 <= mode <= 3
   requires IncFramesValid(frames, active, mode == 0 || mode == 1, program)
 {
+  reveal IncFramesValid();
   if mode == 0 then
     var r := readNodeInc(2 * (|program| - |active|), curNodeId, program, rev, staged, active);
     var rs := ReadNodeIncSteps(2 * (|program| - |active|), curNodeId, program, rev, staged, active);
@@ -4100,6 +4285,7 @@ lemma StepIncInit(
   ensures EvalIncState(0, root, curMemo, curExpr, curVal, curReads, [], {}, baseMemos, ReadStats(0, 0, 0, false, 0), program, rev) ==
     NormIncResult(readNodeInc(2 * |program|, root, program, rev, baseMemos, {}))
 {
+  reveal IncFramesValid();
   reveal EvalIncState();
 }
 
@@ -4121,6 +4307,7 @@ lemma StepIncMode0Abort(
   requires curNodeId in active || (curNodeId !in program && !(curNodeId in staged && staged[curNodeId].verifiedAt == rev))
   ensures EvalIncState(0, curNodeId, curMemo, curExpr, curVal, curReads, frames, active, staged, accStats, program, rev) == NodeIncResult.Abort
 {
+  reveal IncFramesValid();
   reveal EvalIncState();
 }
 
@@ -4148,6 +4335,7 @@ lemma StepIncMode0CacheHit(
     IncStateSteps(1, curNodeId, existing, curExpr, curVal, curReads, frames, active, staged, program, rev) <
       IncStateSteps(0, curNodeId, curMemo, curExpr, curVal, curReads, frames, active, staged, program, rev)
 {
+  reveal IncFramesValid();
   reveal EvalIncState();
   reveal IncStateSteps();
 }
@@ -4179,6 +4367,7 @@ lemma StepIncMode0ZeroDeps(
     IncStateSteps(1, curNodeId, updatedMemo, curExpr, curVal, curReads, frames, active, staged[curNodeId := updatedMemo], program, rev) <
       IncStateSteps(0, curNodeId, curMemo, curExpr, curVal, curReads, frames, active, staged, program, rev)
 {
+  reveal IncFramesValid();
   reveal EvalIncState();
   reveal IncStateSteps();
   SetSubsetStrictCard(active, program.Keys, curNodeId);
@@ -4186,7 +4375,7 @@ lemma StepIncMode0ZeroDeps(
   assert validateDepsInc(rank - 1, 0, existing.deps, 0, existing.verifiedAt, program, rev, staged, active + {curNodeId}) == Clean(staged, zeroStats());
 }
 
-lemma StepIncMode0StartValidate(
+lemma {:isolate_assertions} StepIncMode0StartValidate(
   curNodeId: NodeId,
   existing: Memo,
   curMemo: Memo,
@@ -4216,6 +4405,7 @@ lemma StepIncMode0StartValidate(
     IncStateSteps(0, existing.deps[0], curMemo, curExpr, curVal, curReads, nextFrames, nextActive, staged, program, rev) <
       IncStateSteps(0, curNodeId, curMemo, curExpr, curVal, curReads, frames, active, staged, program, rev)
 {
+  reveal IncFramesValid();
   reveal EvalIncState();
   reveal IncStateSteps();
   var nf := ValidateDep(curNodeId, existing, 0);
@@ -4290,6 +4480,7 @@ lemma StepIncMode0StartEval(
     IncStateSteps(2, curNodeId, curMemo, program[curNodeId].expr, curVal, [], nextFrames, nextActive, staged, program, rev) <
       IncStateSteps(0, curNodeId, curMemo, curExpr, curVal, curReads, frames, active, staged, program, rev)
 {
+  reveal IncFramesValid();
   reveal EvalIncState();
   reveal IncStateSteps();
   var nf := FinishEval(curNodeId, hasExisting, existingVal, existingChangedAt);
@@ -4339,6 +4530,7 @@ lemma StepIncMode1ValidateDirty(
     IncStateSteps(2, curNodeId, curMemo, program[parentId].expr, curVal, [], nextFrames, active, staged, program, rev) <
       IncStateSteps(1, curNodeId, curMemo, curExpr, curVal, curReads, frames, active, staged, program, rev)
 {
+  reveal IncFramesValid();
   reveal EvalIncState();
   reveal IncStateSteps();
   var rest := frames[..|frames| - 1];
@@ -4353,7 +4545,7 @@ lemma StepIncMode1ValidateDirty(
   }
 }
 
-lemma StepIncMode1ValidateNext(
+lemma {:isolate_assertions} StepIncMode1ValidateNext(
   parentId: NodeId,
   existing: Memo,
   idx: int,
@@ -4374,6 +4566,7 @@ lemma StepIncMode1ValidateNext(
   requires accStats.peakFrames == 0 && !accStats.retried
   requires !(curMemo.changedAt > existing.verifiedAt)
   requires idx + 1 < |existing.deps|
+  ensures 0 <= idx
   ensures var rest := frames[..|frames| - 1];
     var nf := ValidateDep(parentId, existing, idx + 1);
     var nextFrames := rest + [nf];
@@ -4384,6 +4577,7 @@ lemma StepIncMode1ValidateNext(
     IncStateSteps(0, existing.deps[idx + 1], curMemo, curExpr, curVal, curReads, nextFrames, active, staged, program, rev) <
       IncStateSteps(1, curNodeId, curMemo, curExpr, curVal, curReads, frames, active, staged, program, rev)
 {
+  reveal IncFramesValid();
   reveal EvalIncState();
   reveal IncStateSteps();
   var rest := frames[..|frames| - 1];
@@ -4455,8 +4649,16 @@ lemma StepIncMode2Expr(
         EvalIncState(2, curNodeId, curMemo, curExpr, curVal, curReads, frames, active, staged, accStats, program, rev) &&
       IncStateSteps(2, curNodeId, curMemo, tryExpr, curVal, curReads, frames + [nf], active, staged, program, rev) <
         IncStateSteps(2, curNodeId, curMemo, curExpr, curVal, curReads, frames, active, staged, program, rev)
+    case BlankToZero(inner) =>
+      var nf := IncFrame.IncBlankToZero;
+      IncFramesValid(frames + [nf], active, false, program) &&
+      EvalIncState(2, curNodeId, curMemo, inner, curVal, curReads, frames + [nf], active, staged, accStats, program, rev) ==
+        EvalIncState(2, curNodeId, curMemo, curExpr, curVal, curReads, frames, active, staged, accStats, program, rev) &&
+      IncStateSteps(2, curNodeId, curMemo, inner, curVal, curReads, frames + [nf], active, staged, program, rev) <
+        IncStateSteps(2, curNodeId, curMemo, curExpr, curVal, curReads, frames, active, staged, program, rev)
   }
 {
+  reveal IncFramesValid();
   reveal EvalIncState();
   reveal IncStateSteps();
   var exprRank := 2 * (|program| - |active|) + 1;
@@ -4512,6 +4714,10 @@ lemma StepIncMode2Expr(
           assert (curReads + first.reads_) + fb.reads_ == curReads + (first.reads_ + fb.reads_);
         }
       }
+    case BlankToZero(inner) =>
+      var nf := IncFrame.IncBlankToZero;
+      assert (frames + [nf])[..|frames|] == frames;
+      IncFramesPushNonOwner(frames, nf, active, false, false, program);
   }
 }
 
@@ -4542,6 +4748,7 @@ lemma StepIncMode3AddRightNum(
     IncStateSteps(2, curNodeId, curMemo, right, curVal, curReads, nextFrames, active, staged, program, rev) <
       IncStateSteps(3, curNodeId, curMemo, curExpr, curVal, curReads, frames, active, staged, program, rev)
 {
+  reveal IncFramesValid();
   reveal EvalIncState();
   reveal IncStateSteps();
   var rest := frames[..|frames| - 1];
@@ -4578,6 +4785,7 @@ lemma StepIncMode3GreaterRightNum(
     IncStateSteps(2, curNodeId, curMemo, right, curVal, curReads, nextFrames, active, staged, program, rev) <
       IncStateSteps(3, curNodeId, curMemo, curExpr, curVal, curReads, frames, active, staged, program, rev)
 {
+  reveal IncFramesValid();
   reveal EvalIncState();
   reveal IncStateSteps();
   var rest := frames[..|frames| - 1];
@@ -4606,6 +4814,7 @@ lemma StepIncMode1Done(
   ensures EvalIncState(1, curNodeId, curMemo, curExpr, curVal, curReads, frames, active, staged, accStats, program, rev) ==
     NodeIncResult.Ok(curMemo, staged, accStats)
 {
+  reveal IncFramesValid();
   reveal EvalIncState();
 }
 
@@ -4639,6 +4848,7 @@ lemma StepIncMode1ValidateLastClean(
     IncStateSteps(1, curNodeId, updatedMemo, curExpr, curVal, curReads, rest, active - {parentId}, staged[parentId := updatedMemo], program, rev) <
       IncStateSteps(1, curNodeId, curMemo, curExpr, curVal, curReads, frames, active, staged, program, rev)
 {
+  reveal IncFramesValid();
   reveal EvalIncState();
   reveal IncStateSteps();
   IncFramesPopOwner(frames, parentId, active, true, true, program);
@@ -4669,6 +4879,7 @@ lemma StepIncMode1RefDone(
     IncStateSteps(3, curNodeId, curMemo, curExpr, curMemo.value, savedReads + [id], rest, active, staged, program, rev) <
       IncStateSteps(1, curNodeId, curMemo, curExpr, curVal, curReads, frames, active, staged, program, rev)
 {
+  reveal IncFramesValid();
   reveal EvalIncState();
   reveal IncStateSteps();
   IncFramesPopNonOwner(frames, active, true, false, program);
@@ -4704,6 +4915,7 @@ lemma StepIncMode3FinishEval(
     IncStateSteps(1, curNodeId, newMemo, curExpr, curVal, curReads, rest, active - {id}, staged[id := newMemo], program, rev) <
       IncStateSteps(3, curNodeId, curMemo, curExpr, curVal, curReads, frames, active, staged, program, rev)
 {
+  reveal IncFramesValid();
   reveal EvalIncState();
   reveal IncStateSteps();
   IncFramesPopOwner(frames, id, active, false, true, program);
@@ -4735,6 +4947,7 @@ lemma StepIncMode3AddRightShort(
     IncStateSteps(3, curNodeId, curMemo, curExpr, nextVal, curReads, rest, active, staged, program, rev) <
       IncStateSteps(3, curNodeId, curMemo, curExpr, curVal, curReads, frames, active, staged, program, rev)
 {
+  reveal IncFramesValid();
   reveal EvalIncState();
   reveal IncStateSteps();
   IncFramesPopNonOwner(frames, active, false, false, program);
@@ -4769,6 +4982,7 @@ lemma StepIncMode3AddFinish(
     IncStateSteps(3, curNodeId, curMemo, curExpr, outV, curReads, rest, active, staged, program, rev) <
       IncStateSteps(3, curNodeId, curMemo, curExpr, curVal, curReads, frames, active, staged, program, rev)
 {
+  reveal IncFramesValid();
   reveal EvalIncState();
   reveal IncStateSteps();
   IncFramesPopNonOwner(frames, active, false, false, program);
@@ -4800,6 +5014,7 @@ lemma StepIncMode3GreaterRightShort(
     IncStateSteps(3, curNodeId, curMemo, curExpr, nextVal, curReads, rest, active, staged, program, rev) <
       IncStateSteps(3, curNodeId, curMemo, curExpr, curVal, curReads, frames, active, staged, program, rev)
 {
+  reveal IncFramesValid();
   reveal EvalIncState();
   reveal IncStateSteps();
   IncFramesPopNonOwner(frames, active, false, false, program);
@@ -4833,6 +5048,7 @@ lemma StepIncMode3GreaterFinish(
     IncStateSteps(3, curNodeId, curMemo, curExpr, outV, curReads, rest, active, staged, program, rev) <
       IncStateSteps(3, curNodeId, curMemo, curExpr, curVal, curReads, frames, active, staged, program, rev)
 {
+  reveal IncFramesValid();
   reveal EvalIncState();
   reveal IncStateSteps();
   IncFramesPopNonOwner(frames, active, false, false, program);
@@ -4875,6 +5091,7 @@ lemma StepIncMode3IfBranch(
       IncStateSteps(2, curNodeId, curMemo, br, curVal, curReads, rest, active, staged, program, rev) <
         IncStateSteps(3, curNodeId, curMemo, curExpr, curVal, curReads, frames, active, staged, program, rev))
 {
+  reveal IncFramesValid();
   reveal EvalIncState();
   reveal IncStateSteps();
   IncFramesPopNonOwner(frames, active, false, false, program);
@@ -4910,6 +5127,37 @@ lemma StepIncMode3IfErrorFallback(
       IncStateSteps(3, curNodeId, curMemo, curExpr, curVal, curReads, rest, active, staged, program, rev) <
         IncStateSteps(3, curNodeId, curMemo, curExpr, curVal, curReads, frames, active, staged, program, rev))
 {
+  reveal IncFramesValid();
+  reveal EvalIncState();
+  reveal IncStateSteps();
+  IncFramesPopNonOwner(frames, active, false, false, program);
+}
+
+lemma StepIncMode3BlankToZero(
+  curNodeId: NodeId,
+  curMemo: Memo,
+  curExpr: Expr,
+  curVal: Value,
+  curReads: seq<NodeId>,
+  frames: seq<IncFrame>,
+  active: set<NodeId>,
+  staged: map<NodeId, Memo>,
+  accStats: ReadStats,
+  program: map<NodeId, Definition>,
+  rev: Revision
+)
+  requires |frames| > 0 && frames[|frames| - 1].IncBlankToZero?
+  requires IncFramesValid(frames, active, false, program)
+  requires accStats.peakFrames == 0 && !accStats.retried
+  ensures var rest := frames[..|frames| - 1];
+    var outV := if curVal.Empty? then Num(0) else curVal;
+    IncFramesValid(rest, active, false, program) &&
+    EvalIncState(3, curNodeId, curMemo, curExpr, outV, curReads, rest, active, staged, accStats, program, rev) ==
+      EvalIncState(3, curNodeId, curMemo, curExpr, curVal, curReads, frames, active, staged, accStats, program, rev) &&
+    IncStateSteps(3, curNodeId, curMemo, curExpr, outV, curReads, rest, active, staged, program, rev) <
+      IncStateSteps(3, curNodeId, curMemo, curExpr, curVal, curReads, frames, active, staged, program, rev)
+{
+  reveal IncFramesValid();
   reveal EvalIncState();
   reveal IncStateSteps();
   IncFramesPopNonOwner(frames, active, false, false, program);

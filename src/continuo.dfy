@@ -32,7 +32,7 @@ datatype Value = Num(value_Num: int) | Bool(value_Bool: bool) | Str(value_Str: s
 
 datatype Outcome = Value(value: Value) | Cycle
 
-datatype Expr = Lit(value: Value) | Ref(id: string) | Add(left: Expr, right: Expr) | Greater(left: Expr, right: Expr) | If(test: Expr, yes: Expr, no: Expr) | IfError(tryExpr: Expr, fallback: Expr)
+datatype Expr = Lit(value: Value) | Ref(id: string) | Add(left: Expr, right: Expr) | Greater(left: Expr, right: Expr) | If(test: Expr, yes: Expr, no: Expr) | IfError(tryExpr: Expr, fallback: Expr) | BlankToZero(inner: Expr)
 
 datatype Definition = Definition(expr: Expr, editedAt: int)
 
@@ -60,9 +60,9 @@ datatype ValidateIncResult = Clean(staged: map<string, Memo>, stats: ReadStats) 
 
 datatype ExprIncResult = Ok(value: Value, reads_: seq<string>, staged: map<string, Memo>, stats: ReadStats) | Abort
 
-datatype RetryFrame = NodeDone(id: string) | AddRight(right: Expr) | AddFinish(leftVal: int) | GreaterRight(right: Expr) | GreaterFinish(leftVal: int) | IfBranch(yes: Expr, no: Expr) | IfErrorFallback(fallback: Expr)
+datatype RetryFrame = NodeDone(id: string) | AddRight(right: Expr) | AddFinish(leftVal: int) | GreaterRight(right: Expr) | GreaterFinish(leftVal: int) | IfBranch(yes: Expr, no: Expr) | IfErrorFallback(fallback: Expr) | RetryBlankToZero
 
-datatype IncFrame = ValidateDep(parentId: string, existing: Memo, idx: int) | FinishEval(id: string, hasExisting: bool, existingValue: Value, existingChangedAt: int) | IncRefDone(id: string, savedReads: seq<string>) | IncAddRight(right: Expr) | IncAddFinish(leftVal: int) | IncGreaterRight(right: Expr) | IncGreaterFinish(leftVal: int) | IncIfBranch(yes: Expr, no: Expr) | IncIfErrorFallback(fallback: Expr)
+datatype IncFrame = ValidateDep(parentId: string, existing: Memo, idx: int) | FinishEval(id: string, hasExisting: bool, existingValue: Value, existingChangedAt: int) | IncRefDone(id: string, savedReads: seq<string>) | IncAddRight(right: Expr) | IncAddFinish(leftVal: int) | IncGreaterRight(right: Expr) | IncGreaterFinish(leftVal: int) | IncIfBranch(yes: Expr, no: Expr) | IncIfErrorFallback(fallback: Expr) | IncBlankToZero
 
 datatype IncRunResult = Ok(memo: Memo, memos: map<string, Memo>, stats: ReadStats) | Abort(peakFrames: int)
 
@@ -150,6 +150,8 @@ function exprNumsSafe(expr: Expr): bool
       ((exprNumsSafe(i_expr_test) && exprNumsSafe(i_expr_yes)) && exprNumsSafe(i_expr_no))
     case IfError(i_expr_tryExpr, i_expr_fallback) =>
       (exprNumsSafe(i_expr_tryExpr) && exprNumsSafe(i_expr_fallback))
+    case BlankToZero(i_expr_inner) =>
+      exprNumsSafe(i_expr_inner)
   }
 }
 
@@ -168,6 +170,8 @@ function exprRefsDefined(expr: Expr, program: map<NodeId, Definition>): bool
       ((exprRefsDefined(i_expr_test, program) && exprRefsDefined(i_expr_yes, program)) && exprRefsDefined(i_expr_no, program))
     case IfError(i_expr_tryExpr, i_expr_fallback) =>
       (exprRefsDefined(i_expr_tryExpr, program) && exprRefsDefined(i_expr_fallback, program))
+    case BlankToZero(i_expr_inner) =>
+      exprRefsDefined(i_expr_inner, program)
   }
 }
 
@@ -224,8 +228,8 @@ function evalExprRef(remaining: int, expr: Expr, program: map<NodeId, Definition
             RefEvalResult(Outcome.Cycle, [i_expr_id])
           else
             var nextActive := (active + {i_expr_id});
-            var inner := evalExprRef((remaining - 1), i_def_val.expr, program, nextActive);
-            RefEvalResult(inner.outcome, [i_expr_id])
+            var inner_2 := evalExprRef((remaining - 1), i_def_val.expr, program, nextActive);
+            RefEvalResult(inner_2.outcome, [i_expr_id])
         else
           RefEvalResult(Outcome.Value(Err(ErrorCode.REF)), [i_expr_id])
     case Add(i_expr_left, i_expr_right) =>
@@ -303,6 +307,15 @@ function evalExprRef(remaining: int, expr: Expr, program: map<NodeId, Definition
           RefEvalResult(fb.outcome, (first.reads_ + fb.reads_))
         else
           first
+    case BlankToZero(i_expr_inner) =>
+      var inner := evalExprRef(remaining, i_expr_inner, program, active);
+      if inner.outcome.Cycle? then
+        inner
+      else
+        if inner.outcome.value.Empty? then
+          RefEvalResult(Outcome.Value(Num(0)), inner.reads_)
+        else
+          inner
   }
 }
 
@@ -669,6 +682,17 @@ function evalExprInc(rank: int, expr: Expr, program: map<NodeId, Definition>, re
           else
             first
       }
+    case BlankToZero(i_expr_inner) =>
+      var inner := evalExprInc(rank, i_expr_inner, program, rev, staged, active);
+      match inner {
+        case Abort =>
+          ExprIncResult.Abort
+        case Ok(i_inner_value, i_inner_reads, i_inner_staged, i_inner_stats) =>
+          if i_inner_value.Empty? then
+            ExprIncResult.Ok(Num(0), i_inner_reads, i_inner_staged, i_inner_stats)
+          else
+            inner
+      }
   }
 }
 
@@ -744,6 +768,9 @@ method exprNumsSafeFast(expr: Expr) returns (res: bool)
             stack := (stack + [i_cur_val.fallback]);
             StackExprSizePush(stack, i_cur_val.tryExpr);
             stack := (stack + [i_cur_val.tryExpr]);
+          case BlankToZero(_) =>
+            StackExprSizePush(stack, i_cur_val.inner);
+            stack := (stack + [i_cur_val.inner]);
         }
       case None =>
         return true;
@@ -811,6 +838,10 @@ method exprRefsDefinedFast(expr: Expr, program: map<NodeId, Definition>) returns
             StackExprSizePush(stack, i_cur_val.tryExpr);
             StackRefsDefinedPush(stack, i_cur_val.tryExpr, program);
             stack := (stack + [i_cur_val.tryExpr]);
+          case BlankToZero(_) =>
+            StackExprSizePush(stack, i_cur_val.inner);
+            StackRefsDefinedPush(stack, i_cur_val.inner, program);
+            stack := (stack + [i_cur_val.inner]);
         }
       case None =>
         return true;
@@ -997,6 +1028,11 @@ method evalFromScratchFast(program: map<NodeId, Definition>, root: NodeId) retur
             RetryFramesPushNonNode(frames, nf, active, program);
             frames := (frames + [nf]);
             curExpr := curExpr.tryExpr;
+          case BlankToZero(_) =>
+            var nf := RetryFrame.RetryBlankToZero;
+            RetryFramesPushNonNode(frames, nf, active, program);
+            frames := (frames + [nf]);
+            curExpr := curExpr.inner;
         }
       } else {
         ghost var oldFrames := frames;
@@ -1099,6 +1135,14 @@ method evalFromScratchFast(program: map<NodeId, Definition>, root: NodeId) retur
                   case _ =>
 
                 }
+              case RetryBlankToZero =>
+                RetryFramesPopNonNode(oldFrames, active, program);
+                match curVal {
+                  case Empty =>
+                    curVal := Num(0);
+                  case _ =>
+
+                }
             }
           case None =>
             return RetryEvalResult(Outcome.Value(curVal), peakFrames);
@@ -1134,6 +1178,7 @@ method mergeMemoOverlay(base: map<NodeId, Memo>, overlay: map<NodeId, Memo>) ret
     assert i_k_keys[..i_k_idx] == i_k_keys[..i_k_idx - 1] + [k];
   }
   assert i_k_keys[..|i_k_keys|] == i_k_keys;
+  reveal MergeMemoMaps();
   return merged;
 }
 
@@ -1210,6 +1255,7 @@ method readNodeIncFast(program: map<NodeId, Definition>, rev: Revision, baseMemo
           i_branch3 := i_branch2;
       }
       var existing := i_branch3;
+      MergeMemoMapsLookup(baseMemos, overlay, curNodeId);
       assert existing == (if curNodeId in MergeMemoMaps(baseMemos, overlay) then Some(MergeMemoMaps(baseMemos, overlay)[curNodeId]) else None);
       if ((match existing { case Some(_) => true case None => false }) && (existing.value.verifiedAt == rev)) {
         StepIncMode0CacheHit(
@@ -1359,6 +1405,7 @@ method readNodeIncFast(program: map<NodeId, Definition>, rev: Revision, baseMemo
               curVal := copyValue(curMemo.value);
               mode := 3;
             case _ =>
+              IncFramesMode1Top(oldFrames, active, program);
               return IncRunResult.Abort(peakFrames);
           }
         case None =>
@@ -1404,6 +1451,10 @@ method readNodeIncFast(program: map<NodeId, Definition>, rev: Revision, baseMemo
           var nf := IncIfErrorFallback(curExpr.fallback);
           frames := (frames + [nf]);
           curExpr := curExpr.tryExpr;
+        case BlankToZero(_) =>
+          var nf := IncFrame.IncBlankToZero;
+          frames := (frames + [nf]);
+          curExpr := curExpr.inner;
       }
     } else {
       var f := (if (|frames| > 0) then Some(frames[(|frames| - 1)]) else None);
@@ -1575,10 +1626,25 @@ method readNodeIncFast(program: map<NodeId, Definition>, rev: Revision, baseMemo
                 case _ =>
 
               }
+            case IncBlankToZero =>
+              StepIncMode3BlankToZero(
+                curNodeId, curMemo, curExpr, curVal, curReads,
+                oldFrames, active, MergeMemoMaps(baseMemos, oldOverlay),
+                ReadStats(defsExecuted, depsChecked, cacheHits, false, 0),
+                program, rev
+              );
+              match curVal {
+                case Empty =>
+                  curVal := Num(0);
+                case _ =>
+
+              }
             case _ =>
+              IncFramesMode3Top(oldFrames, active, program);
               return IncRunResult.Abort(peakFrames);
           }
         case None =>
+          IncFramesMode3Top(oldFrames, active, program);
           return IncRunResult.Abort(peakFrames);
       }
     }

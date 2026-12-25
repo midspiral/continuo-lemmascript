@@ -64,9 +64,9 @@ jobs:
 
       - name: Ensure committed proof artifacts are clean and axiom-free
         run: |
-          git diff --exit-code -- src/continuo.dfy proofs/continuo_laws.dfy
-          ! grep -En '\b(assume|axiom)\b' src/continuo.dfy proofs/continuo_laws.dfy
+          git diff --exit-code -- src/continuo.dfy src/sheet_core.dfy proofs/continuo_laws.dfy proofs/sheet_laws.dfy
+          ! grep -En '\b(assume|axiom)\b' src/continuo.dfy src/sheet_core.dfy proofs/continuo_laws.dfy proofs/sheet_laws.dfy
 
-      - name: Smoke-test plain Node ESM dist export
+      - name: Smoke-test plain Node ESM dist exports (root + sheet)
         run: |
-          node --input-type=module -e 'import { createEngine, lit, ref, applyBatch, applyBatchFast, getNode, getNodeFast } from "./dist/index.js"; const s0 = createEngine(); const updates = [{ id: "A", expr: lit({ tag: "Num", value: 7 }) }, { id: "B", expr: ref("A") }]; const b = applyBatch(s0, updates); const bf = applyBatchFast(s0, updates); if (!b.ok || !bf.ok) process.exit(1); const r = getNode(b.state, "B"); const rf = getNodeFast(bf.state, "B"); if (r.outcome.tag !== "Value" || r.outcome.value.tag !== "Num" || r.outcome.value.value !== 7) process.exit(1); if (rf.outcome.tag !== "Value" || rf.outcome.value.tag !== "Num" || rf.outcome.value.value !== 7) process.exit(1);'
+          node --input-type=module -e 'import { createEngine, lit, ref, applyBatch, applyBatchFast, getNode, getNodeFast } from "./dist/index.js"; import { createSheet, setCells, fillRange, readCell } from "./dist/sheet.js"; const s0 = createEngine(); const updates = [{ id: "A", expr: lit({ tag: "Num", value: 7 }) }, { id: "B", expr: ref("A") }]; const b = applyBatch(s0, updates); const bf = applyBatchFast(s0, updates); if (!b.ok || !bf.ok) process.exit(1); const r = getNode(b.state, "B"); const rf = getNodeFast(bf.state, "B"); if (r.outcome.tag !== "Value" || r.outcome.value.tag !== "Num" || r.outcome.value.value !== 7) process.exit(1); if (rf.outcome.tag !== "Value" || rf.outcome.value.tag !== "Num" || rf.outcome.value.value !== 7) process.exit(1); const sh0 = setCells(createSheet(), [{ coord: { row: 0, col: 0 }, input: "7" }, { coord: { row: 1, col: 0 }, input: "9" }, { coord: { row: 0, col: 1 }, input: "=A1" }]); if (!sh0.ok) process.exit(1); const sh1 = fillRange(sh0.state, { row: 0, col: 1 }, { row: 1, col: 1 }, { row: 1, col: 1 }); if (!sh1.ok) process.exit(1); const shR = readCell(sh1.state, { row: 1, col: 1 }); if (shR.outcome.tag !== "Value" || shR.outcome.value.tag !== "Num" || shR.outcome.value.value !== 9) process.exit(1);'
