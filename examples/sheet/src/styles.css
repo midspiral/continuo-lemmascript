@@ -56,10 +56,55 @@ body {
   color: #5c7080;
 }
 
+.meta-group {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
 .storage-tag {
   font-size: 12px;
   color: #5c7080;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.welcome-card {
+  border-radius: 8px;
+  padding: 24px 28px;
+  border: 1px solid #cbd5e1;
+  background: #ffffff;
+  max-width: 720px;
+}
+
+.welcome-card h2 {
+  margin: 0 0 8px;
+  font-size: 20px;
+}
+
+.welcome-lead {
+  margin: 0 0 14px;
+  color: #334155;
+  line-height: 1.5;
+}
+
+.welcome-list {
+  margin: 0 0 18px;
+  padding-left: 20px;
+  color: #334155;
+  line-height: 1.6;
+}
+
+.welcome-list code {
+  background: #f1f5f9;
+  padding: 1px 4px;
+  border-radius: 3px;
+  font-size: 12px;
+}
+
+.welcome-actions {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
 }
 
 .banner {
@@ -187,14 +232,36 @@ button:disabled {
   color: #475569;
 }
 
-.formula-bar {
+.formula-section {
   display: flex;
-  align-items: center;
-  gap: 8px;
+  flex-direction: column;
+  gap: 4px;
   background: #ffffff;
   padding: 8px 10px;
   border: 1px solid #d8e1e8;
   border-radius: 6px;
+}
+
+.formula-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.formula-input-active {
+  border-color: #2563eb;
+  box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.15);
+}
+
+.formula-hint {
+  font-size: 12px;
+  color: #64748b;
+  padding-left: 52px;
+}
+
+.formula-hint-active {
+  color: #1d4ed8;
+  font-weight: 500;
 }
 
 .cell-badge {
@@ -276,6 +343,12 @@ button:disabled {
   outline: 2px solid #2563eb;
   outline-offset: -2px;
   background: #eff6ff;
+}
+
+.sheet-cell-referenced {
+  outline: 2px dashed #0d9488;
+  outline-offset: -2px;
+  background: #f0fdfa;
 }
 
 .sheet-cell-error {

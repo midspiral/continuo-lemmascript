@@ -20,7 +20,7 @@ Different layers carry different guarantees:
 
 - **Proved in Dafny (all inputs, zero `assume`s / zero `axiom`s):** Only [`src/continuo.ts`](src/continuo.ts) (incremental computation engine) and [`src/sheet_core.ts`](src/sheet_core.ts) (coordinate arithmetic, signed fill, structural insert/delete rewrites, range bounds, and AST depth preservation) are translated via LemmaScript and verified directly in Dafny (`src/*.dfy` is additions-only over `src/*.dfy.gen`).
 - **Model-checked in bounded TLC + MBT replay (not unbounded Dafny proofs):** [`src/session.ts`](src/session.ts) is verified against [`specs/session.qnt`](specs/session.qnt) within explicit finite bounds (2 cells, revisions `0..4`, history depth `2`, at most 1 pending save) with 6 individual targeted-invariant mutants and 2,800 replayed traces. Bounded safety checking provides no liveness or eventual-delivery guarantee without a host weak-fairness assumption on async storage resolution.
-- **Tested (not formally proved):** Formula parsing/printing/compilation/serialization in [`src/sheet.ts`](src/sheet.ts) and the React/`localStorage` host adapter in [`examples/sheet/`](examples/sheet/README.md) are checked by differential/physical-grid oracle tests and 13 real Chromium Playwright tests.
+- **Tested (not formally proved):** Formula parsing/printing/compilation/serialization in [`src/sheet.ts`](src/sheet.ts) and the React/`localStorage` host adapter in [`examples/sheet/`](examples/sheet/README.md) are checked by differential/physical-grid oracle tests and 14 real Chromium Playwright tests.
 
 **Demo storage model:** The interactive demo ([`examples/sheet/`](examples/sheet/README.md)) persists a single versioned JSON record (`PersistedWorkbookV1`) per key in browser `localStorage` under a **local, single-writer contract** — one tab/writer per workbook, where a commit means `localStorage.setItem` succeeded. It makes no claim about physical disk durability, cross-tab concurrency, or multi-user collaboration.
 
@@ -32,7 +32,7 @@ Different layers carry different guarantees:
 | Individual mutation & reachability | [`scripts/mutate-session.mjs`](scripts/mutate-session.mjs) | **8/8 reachability probes** proved via TLC; **6/6 targeted mutants** caught by their single named invariant **alone** (early partial publish, non-monotone undo revision, dropped `$` flag on undo, eager undo pop on failed save, blank overwrite on corrupt load, and storage erasure on read error). |
 | Real-session MBT replay | [`test/session_mbt.mjs`](test/session_mbt.mjs) | **2,800 traces / 25,120 verified steps** (`2,000` full-fault + `800` history-focus, `0` mismatches, including `202` completed redos and `42` completed `$`-flag redos), comparing exact formulas, independent outcomes, revisions, undo/redo stacks, effects, and stored JSON records. |
 | Unit, oracle & scale tests | [`test/`](test/) | **33/33 passed**: 120 query-order permutations on the opening example, 250-seed differential oracle fuzzer, 10,000-node chain/cycle, 30-level retry diamond, 50,000-node batch, 50,000-arg wide `SUM`, 200-seed physical labeled-grid structural oracle, and session reducer tests. |
-| Real Chromium E2E | [`test/browser.test.mjs`](test/browser.test.mjs), [`examples/sheet/`](examples/sheet/README.md) | **13/13 passed** in headless Chromium (`159.0.8154.113`) against Vite dev mode with `<React.StrictMode>` (`mounts = 2`) and real `localStorage` (fill, mixed refs, `+Row`, boundary fill guards at `A1000`/`Z1`, rapid `Tab`/`Enter`, async `draftVersion`, CDP IME `ni -> 你好`, `QuotaExceededError` + retry, corrupt load, denied `localStorage` getter, uncommitted draft guard, viewport jump, OOB paste rejection, 1,000-cell TSV paste + Undo/Redo/Reload). |
+| Real Chromium E2E | [`test/browser.test.mjs`](test/browser.test.mjs), [`examples/sheet/`](examples/sheet/README.md) | **14/14 passed** in headless Chromium (`159.0.8154.113`) against Vite dev mode with `<React.StrictMode>` (`mounts = 2`) and real `localStorage` (welcome/sample workbook, click/arrow formula reference picking, full arrow navigation, fill, mixed refs, `+Row`, boundary fill guards at `A1000`/`Z1`, rapid `Tab`/`Enter`, async `draftVersion`, CDP IME `ni -> 你好`, `QuotaExceededError` + retry, corrupt load, denied `localStorage` getter, uncommitted draft guard, viewport jump, OOB paste rejection, 1,000-cell TSV paste + Undo/Redo/Reload). |
 
 ## Usage
 
@@ -140,7 +140,7 @@ npm run verify:core     # LemmaScript codegen + Dafny verification (2,252 VCs)
 npm --prefix examples/sheet install
 npm run build:example   # Build React spreadsheet demo (examples/sheet)
 npm run dev:example     # Run interactive React spreadsheet demo locally
-npm run test:browser    # 13 real Chromium E2E tests with real localStorage
+npm run test:browser    # 14 real Chromium E2E tests with real localStorage
 ```
 
 For Dafny and TLC checks locally, set `LEMMASCRIPT_ROOT`, `LEMMASCRIPT_QUINT_ROOT`, and (recommended for deterministic solver performance) `DAFNY_SOLVER_PATH` pointing to Z3 4.16.0 (matching [`.github/workflows/verify.yml`](.github/workflows/verify.yml)).

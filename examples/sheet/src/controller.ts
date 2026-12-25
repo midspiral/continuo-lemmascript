@@ -211,6 +211,52 @@ export class BrowserSheetController {
     this.dispatchSessionAction({ tag: "CreateNew" }, false)
   }
 
+  /** Create a new workbook and populate a compact interactive sample demonstrating formulas, `$` refs, `IF`, and `SUM`. */
+  loadSampleWorkbook(): void {
+    if (this.session.status === "uninitialized") {
+      this.createNewWorkbook()
+    }
+    if (this.session.status !== "ready") return
+    const sampleEdits: CellEditInput[] = [
+      { coord: { row: 0, col: 0 }, input: "Item" },
+      { coord: { row: 0, col: 1 }, input: "Q1" },
+      { coord: { row: 0, col: 2 }, input: "Q2" },
+      { coord: { row: 0, col: 3 }, input: "Total" },
+      { coord: { row: 0, col: 4 }, input: "With Bonus" },
+      { coord: { row: 0, col: 5 }, input: "Status" },
+      { coord: { row: 0, col: 7 }, input: "Bonus" },
+      { coord: { row: 1, col: 7 }, input: "10" },
+      { coord: { row: 1, col: 0 }, input: "Alpha" },
+      { coord: { row: 1, col: 1 }, input: "40" },
+      { coord: { row: 1, col: 2 }, input: "55" },
+      { coord: { row: 1, col: 3 }, input: "=B2 + C2" },
+      { coord: { row: 1, col: 4 }, input: "=D2 + $H$2" },
+      { coord: { row: 1, col: 5 }, input: '=IF(E2 > 100, "High", "OK")' },
+      { coord: { row: 2, col: 0 }, input: "Beta" },
+      { coord: { row: 2, col: 1 }, input: "25" },
+      { coord: { row: 2, col: 2 }, input: "35" },
+      { coord: { row: 2, col: 3 }, input: "=B3 + C3" },
+      { coord: { row: 2, col: 4 }, input: "=D3 + $H$2" },
+      { coord: { row: 2, col: 5 }, input: '=IF(E3 > 100, "High", "OK")' },
+      { coord: { row: 3, col: 0 }, input: "Gamma" },
+      { coord: { row: 3, col: 1 }, input: "60" },
+      { coord: { row: 3, col: 2 }, input: "45" },
+      { coord: { row: 3, col: 3 }, input: "=B4 + C4" },
+      { coord: { row: 3, col: 4 }, input: "=D4 + $H$2" },
+      { coord: { row: 3, col: 5 }, input: '=IF(E4 > 100, "High", "OK")' },
+      { coord: { row: 4, col: 0 }, input: "Sum" },
+      { coord: { row: 4, col: 1 }, input: "=SUM(B2:B4)" },
+      { coord: { row: 4, col: 2 }, input: "=SUM(C2:C4)" },
+      { coord: { row: 4, col: 3 }, input: "=SUM(D2:D4)" },
+      { coord: { row: 4, col: 4 }, input: "=SUM(E2:E4)" },
+    ]
+    this.dispatchSessionAction(
+      { tag: "SubmitSetCells", edits: sampleEdits, draftVersion: this.draft.version },
+      true,
+    )
+    this.selectCell({ row: 1, col: 3 }, { commitDirty: false })
+  }
+
   setComposing(active: boolean): void {
     if (this.composing === active) return
     this.composing = active

@@ -833,6 +833,84 @@ try {
     console.log("ok   browser 13: boundary fill guards disable Fill Down / +1R,+1C at A1000 and Z1 without clobbering neighbors")
   }
 
+  // ── Test 14: Sample workbook, point-and-click formulas (`=` + click), and Arrow navigation ──
+  {
+    const context = await browser.newContext()
+    const page = await context.newPage()
+
+    // Part A: Open Sample Workbook from welcome screen
+    await page.goto(`${server.baseUrl}/?key=test-sample-ux`)
+    await page.getByTestId("load-sample-btn").click()
+    await page.getByTestId("sheet-grid").waitFor()
+    assert.equal(await cellDisplay(page, "D2"), "95")
+    assert.equal(await cellDisplay(page, "E2"), "105")
+    assert.equal(await cellDisplay(page, "F2"), "High")
+    assert.equal(await cellDisplay(page, "E5"), "290")
+
+    // Part B: Exact user flow — type 1, ArrowDown, type 2, ArrowDown, type =, click A1, +, click A2, Enter
+    await page.goto(`${server.baseUrl}/?key=test-formula-click-arrows`)
+    await page.getByTestId("create-new-btn").click()
+    await page.getByTestId("sheet-grid").waitFor()
+
+    await page.getByTestId("cell-A1").click()
+    const input = page.getByTestId("formula-input")
+    await page.keyboard.type("1")
+    await page.keyboard.press("ArrowDown")
+    assert.equal((await page.getByTestId("active-cell-label").innerText()).trim(), "A2")
+    assert.equal(await cellDisplay(page, "A1"), "1")
+
+    await page.keyboard.type("2")
+    await page.keyboard.press("ArrowDown")
+    assert.equal((await page.getByTestId("active-cell-label").innerText()).trim(), "A3")
+    assert.equal(await cellDisplay(page, "A2"), "2")
+
+    // Click-to-reference formula building (`=` -> click A1 -> `+` -> click A2 -> Enter)
+    await page.keyboard.type("=")
+    await page.getByTestId("cell-A1").click()
+    assert.equal(await page.getByTestId("error-banner").count(), 0, "clicking A1 after '=' must not error")
+    assert.equal((await page.getByTestId("active-cell-label").innerText()).trim(), "A3")
+    assert.equal(await input.inputValue(), "=A1")
+
+    await page.keyboard.type("+")
+    await page.getByTestId("cell-A2").click()
+    assert.equal(await input.inputValue(), "=A1+A2")
+    await page.keyboard.press("Enter")
+    assert.equal(await cellDisplay(page, "A3"), "3")
+    assert.equal(await cellFormula(page, "A3"), "=A1 + A2")
+
+    // ArrowUp / ArrowRight / ArrowLeft grid navigation from A4
+    assert.equal((await page.getByTestId("active-cell-label").innerText()).trim(), "A4")
+    await page.keyboard.press("ArrowUp")
+    assert.equal((await page.getByTestId("active-cell-label").innerText()).trim(), "A3")
+    await page.keyboard.press("ArrowUp")
+    assert.equal((await page.getByTestId("active-cell-label").innerText()).trim(), "A2")
+    await page.keyboard.press("ArrowRight")
+    assert.equal((await page.getByTestId("active-cell-label").innerText()).trim(), "B2")
+    await page.keyboard.press("ArrowLeft")
+    assert.equal((await page.getByTestId("active-cell-label").innerText()).trim(), "A2")
+
+    // Formula range via click + Shift+click (`=SUM(A1:A2)`) in B3
+    await page.getByTestId("cell-B3").click()
+    await page.keyboard.type("=SUM(")
+    await page.getByTestId("cell-A1").click()
+    await page.getByTestId("cell-A2").click({ modifiers: ["Shift"] })
+    assert.equal(await input.inputValue(), "=SUM(A1:A2")
+    await page.keyboard.type(")")
+    await page.keyboard.press("Enter")
+    assert.equal(await cellDisplay(page, "B3"), "3")
+
+    // Keyboard arrow formula picking (`=` + ArrowUp in B4 picks B3!)
+    assert.equal((await page.getByTestId("active-cell-label").innerText()).trim(), "B4")
+    await page.keyboard.type("=")
+    await page.keyboard.press("ArrowUp")
+    assert.equal(await input.inputValue(), "=B3")
+    await page.keyboard.press("Enter")
+    assert.equal(await cellDisplay(page, "B4"), "3")
+
+    await context.close()
+    console.log("ok   browser 14: sample workbook, click/Shift+click formula refs, and full Arrow navigation")
+  }
+
   console.log("\n=== Tested Chromium Environment Summary ===")
   console.log(JSON.stringify(metrics, null, 2))
 } finally {
