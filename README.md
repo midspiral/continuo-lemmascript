@@ -1,8 +1,11 @@
 # `continuo-lemmascript`
 
 [![Verify](https://github.com/midspiral/continuo-lemmascript/actions/workflows/verify.yml/badge.svg)](https://github.com/midspiral/continuo-lemmascript/actions/workflows/verify.yml)
+[![Live Demo](https://img.shields.io/badge/Live%20Demo-GitHub%20Pages-2563eb)](https://midspiral.github.io/continuo-lemmascript/)
 
 **Continuo is a formally verified incremental computation engine for TypeScript, demonstrated through an interactive spreadsheet with verified reference rewriting and a model-checked persistence protocol.**
+
+**[Try the live interactive spreadsheet demo →](https://midspiral.github.io/continuo-lemmascript/)** (runs locally in your browser with `localStorage`; see [`examples/sheet/README.md`](examples/sheet/README.md) for local run instructions and measured Chromium limits).
 
 Built with [LemmaScript](https://github.com/midspiral/LemmaScript), [Dafny](https://dafny.org/), and [Quint](https://quint-lang.org/), with zero runtime dependencies. Published as an open-source research and engineering showcase (not a stability commitment for the public API or npm distribution). See [DESIGN.md](DESIGN.md) for the full design rationale, formal obligations, and v0.1 scope.
 
