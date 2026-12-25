@@ -7,7 +7,7 @@
 
 **[Try the live interactive spreadsheet demo →](https://midspiral.github.io/continuo-lemmascript/)** (runs locally in your browser with `localStorage`; see [`examples/sheet/README.md`](examples/sheet/README.md) for local run instructions and measured Chromium limits).
 
-Built with [LemmaScript](https://github.com/midspiral/LemmaScript), [Dafny](https://dafny.org/), and [Quint](https://quint-lang.org/), with zero runtime dependencies. Published as an open-source research and engineering showcase (not a stability commitment for the public API or npm distribution). See [DESIGN.md](DESIGN.md) for the full design rationale, formal obligations, and v0.1 scope.
+Built with [LemmaScript](https://github.com/midspiral/LemmaScript), [Dafny](https://dafny.org/), and [Quint](https://quint-lang.org/), with zero runtime dependencies. Published as an open-source research and engineering showcase (not a stability commitment for the public API or npm distribution). See [DESIGN.md](DESIGN.md) for the architecture and formal obligations, and [RETROSPECTIVE.md](RETROSPECTIVE.md) for an honest record of what the proofs held up against and every concrete bug caught outside them across M1–M4.
 
 ## Architecture
 
