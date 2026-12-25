@@ -12,6 +12,7 @@
     "src/index.ts",
     "src/continuo.ts",
     "src/sheet_core.ts",
-    "src/sheet.ts"
+    "src/sheet.ts",
+    "src/session.ts"
   ]
 }

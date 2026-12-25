@@ -25,10 +25,25 @@ export function resolveLscCli() {
   return resolve(resolveLsRoot(), "tools/dist/lsc.js")
 }
 
+export function resolveLsqCli() {
+  const candidates = [
+    process.env.LEMMASCRIPT_QUINT_ROOT,
+    ".tooling/lemmascript-quint",
+    "../lemmascript-quint",
+  ].filter(Boolean)
+  for (const dir of candidates) {
+    const cli = resolve(dir, "dist/cli.js")
+    if (existsSync(cli)) return cli
+  }
+  throw new Error("Build lemmascript-quint first (or set LEMMASCRIPT_QUINT_ROOT).")
+}
+
 export function envWithLocalBins(extra = {}) {
   const localBin = resolve("node_modules/.bin")
+  const brewJavaBin = "/opt/homebrew/opt/openjdk/bin"
   const prefixes = []
   if (existsSync(localBin)) prefixes.push(localBin)
+  if (existsSync(brewJavaBin)) prefixes.push(brewJavaBin)
   const curPath = process.env.PATH || ""
   const nextPath = prefixes.length > 0 ? `${prefixes.join(delimiter)}${delimiter}${curPath}` : curPath
   const lsRoot = tryResolveLsRoot()

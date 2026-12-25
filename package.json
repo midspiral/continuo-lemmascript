@@ -13,6 +13,10 @@
     "./sheet": {
       "types": "./dist/sheet.d.ts",
       "default": "./dist/sheet.js"
+    },
+    "./session": {
+      "types": "./dist/session.d.ts",
+      "default": "./dist/session.js"
     }
   },
   "files": [
@@ -20,6 +24,7 @@
     "src/continuo.ts",
     "src/sheet_core.ts",
     "src/sheet.ts",
+    "src/session.ts",
     "dist",
     "DESIGN.md"
   ],
@@ -29,11 +34,20 @@
     "build:lib": "tsc -p tsconfig.lib.json",
     "build": "npm run typecheck && npm run build:lib",
     "verify:core": "node scripts/verify.mjs dafny",
-    "test": "tsx --test test/continuo.test.ts test/continuo_m2.test.ts test/sheet.test.ts",
-    "verify:all": "npm run build && npm run verify:core && npm test"
+    "quint:check": "node scripts/verify.mjs quint-run",
+    "quint:verify": "node scripts/verify.mjs quint-verify",
+    "test:mutate": "node scripts/mutate-session.mjs",
+    "test:mbt": "node test/session_mbt.mjs",
+    "build:example": "npm --prefix examples/sheet run build",
+    "dev:example": "npm --prefix examples/sheet run dev",
+    "test:browser": "node test/browser.test.mjs",
+    "test": "tsx --test test/continuo.test.ts test/continuo_m2.test.ts test/sheet.test.ts test/session.test.ts",
+    "verify:all": "npm run build && npm run verify:core && npm run quint:check && npm run quint:verify && npm run test:mutate && npm test && npm run test:mbt && npm run build:example"
   },
   "devDependencies": {
+    "@informalsystems/quint": "^0.32.0",
     "@types/node": "^25.5.0",
+    "playwright-core": "^1.59.0",
     "tsx": "^4.22.4",
     "typescript": "^5.8.0"
   }

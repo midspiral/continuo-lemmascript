@@ -11,8 +11,8 @@ permissions:
   contents: read
 
 jobs:
-  dafny-and-tests:
-    name: Dafny Proofs (Z3 4.16.0) & Tests
+  dafny:
+    name: Dafny Proofs (2,252 VCs, Z3 4.16.0)
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -56,17 +56,67 @@ jobs:
         working-directory: .tooling/LemmaScript
         run: npm ci && npm run build
 
-      - name: Run build, Dafny verification, and tests
+      - name: Run build and Dafny verification
         env:
           LEMMASCRIPT_ROOT: ${{ github.workspace }}/.tooling/LemmaScript
           DAFNY_SOLVER_PATH: ${{ github.workspace }}/.tooling/z3/z3-4.16.0-x64-glibc-2.39/bin/z3
-        run: npm run verify:all
+        run: npm run build && npm run verify:core
 
       - name: Ensure committed proof artifacts are clean and axiom-free
         run: |
           git diff --exit-code -- src/continuo.dfy src/sheet_core.dfy proofs/continuo_laws.dfy proofs/sheet_laws.dfy
           ! grep -En '\b(assume|axiom)\b' src/continuo.dfy src/sheet_core.dfy proofs/continuo_laws.dfy proofs/sheet_laws.dfy
 
-      - name: Smoke-test plain Node ESM dist exports (root + sheet)
+  session-and-browser:
+    name: TLC, Individual Mutants, MBT, Tests & Chromium
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          cache: npm
+
+      - name: Setup Java (for exhaustive TLC model checking)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Install library and example dependencies
         run: |
-          node --input-type=module -e 'import { createEngine, lit, ref, applyBatch, applyBatchFast, getNode, getNodeFast } from "./dist/index.js"; import { createSheet, setCells, fillRange, readCell } from "./dist/sheet.js"; const s0 = createEngine(); const updates = [{ id: "A", expr: lit({ tag: "Num", value: 7 }) }, { id: "B", expr: ref("A") }]; const b = applyBatch(s0, updates); const bf = applyBatchFast(s0, updates); if (!b.ok || !bf.ok) process.exit(1); const r = getNode(b.state, "B"); const rf = getNodeFast(bf.state, "B"); if (r.outcome.tag !== "Value" || r.outcome.value.tag !== "Num" || r.outcome.value.value !== 7) process.exit(1); if (rf.outcome.tag !== "Value" || rf.outcome.value.tag !== "Num" || rf.outcome.value.value !== 7) process.exit(1); const sh0 = setCells(createSheet(), [{ coord: { row: 0, col: 0 }, input: "7" }, { coord: { row: 1, col: 0 }, input: "9" }, { coord: { row: 0, col: 1 }, input: "=A1" }]); if (!sh0.ok) process.exit(1); const sh1 = fillRange(sh0.state, { row: 0, col: 1 }, { row: 1, col: 1 }, { row: 1, col: 1 }); if (!sh1.ok) process.exit(1); const shR = readCell(sh1.state, { row: 1, col: 1 }); if (shR.outcome.tag !== "Value" || shR.outcome.value.tag !== "Num" || shR.outcome.value.value !== 9) process.exit(1);'
+          npm ci
+          npm --prefix examples/sheet ci
+
+      - name: Install Playwright Chromium
+        run: npx playwright-core install --with-deps chromium
+
+      - uses: actions/checkout@v6
+        with:
+          repository: midspiral/lemmascript-quint
+          ref: main
+          path: .tooling/lemmascript-quint
+
+      - name: Build lemmascript-quint
+        working-directory: .tooling/lemmascript-quint
+        run: npm ci && npm run build
+
+      - name: Run build, unit tests, Quint, TLC, individual mutants, MBT, example build & Chromium tests
+        env:
+          LEMMASCRIPT_QUINT_ROOT: ${{ github.workspace }}/.tooling/lemmascript-quint
+        run: |
+          npm run build
+          npm test
+          npm run quint:check
+          npm run quint:verify
+          npm run test:mutate
+          npm run test:mbt
+          npm run build:example
+          npm run test:browser
+
+      - name: Smoke-test plain Node ESM dist exports (root + sheet + session)
+        run: |
+          node --input-type=module -e 'import { createEngine, lit, ref, applyBatch, applyBatchFast, getNode, getNodeFast } from "./dist/index.js"; import { createSheet, setCells, fillRange, readCell } from "./dist/sheet.js"; import { createSession, reduceSession, readSessionSnapshot } from "./dist/session.js"; const s0 = createEngine(); const updates = [{ id: "A", expr: lit({ tag: "Num", value: 7 }) }, { id: "B", expr: ref("A") }]; const b = applyBatch(s0, updates); const bf = applyBatchFast(s0, updates); if (!b.ok || !bf.ok) process.exit(1); const r = getNode(b.state, "B"); const rf = getNodeFast(bf.state, "B"); if (r.outcome.tag !== "Value" || r.outcome.value.tag !== "Num" || r.outcome.value.value !== 7) process.exit(1); if (rf.outcome.tag !== "Value" || rf.outcome.value.tag !== "Num" || rf.outcome.value.value !== 7) process.exit(1); const sh0 = setCells(createSheet(), [{ coord: { row: 0, col: 0 }, input: "7" }, { coord: { row: 1, col: 0 }, input: "9" }, { coord: { row: 0, col: 1 }, input: "=A1" }]); if (!sh0.ok) process.exit(1); const sh1 = fillRange(sh0.state, { row: 0, col: 1 }, { row: 1, col: 1 }, { row: 1, col: 1 }); if (!sh1.ok) process.exit(1); const shR = readCell(sh1.state, { row: 1, col: 1 }); if (shR.outcome.tag !== "Value" || shR.outcome.value.tag !== "Num" || shR.outcome.value.value !== 9) process.exit(1); let ses = createSession(); ses = reduceSession(ses, { tag: "CreateNew" }).state; const tr = reduceSession(ses, { tag: "SubmitSetCell", coord: { row: 0, col: 0 }, input: "42" }); if (tr.rejectedReason !== null || tr.effects[0]?.tag !== "WriteStorage") process.exit(1); const done = reduceSession(tr.state, { tag: "SaveSucceeded", reqId: tr.effects[0].reqId }); const snap = readSessionSnapshot(done.state, [{ row: 0, col: 0 }]).snapshot; if (snap.revision !== 1 || snap.outcomes.get("A1")?.tag !== "Value") process.exit(1);'
