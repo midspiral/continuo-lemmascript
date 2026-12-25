@@ -1,0 +1,5 @@
+{
+  "proof-files": {
+    "src/continuo.ts": ["proofs/continuo_laws.dfy"]
+  }
+}

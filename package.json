@@ -1,0 +1,34 @@
+{
+  "name": "continuo-lemmascript",
+  "version": "0.1.0",
+  "description": "A formally verified, zero-dependency incremental computing library in TypeScript (LemmaScript + Dafny + Quint).",
+  "license": "MIT",
+  "type": "module",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "src/index.ts",
+    "src/continuo.ts",
+    "dist",
+    "DESIGN.md"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit && npm run typecheck:portable",
+    "typecheck:portable": "tsc -p tsconfig.portable.json",
+    "build:lib": "tsc -p tsconfig.lib.json",
+    "build": "npm run typecheck && npm run build:lib",
+    "verify:core": "node scripts/verify.mjs dafny",
+    "test": "tsx --test test/continuo.test.ts",
+    "verify:all": "npm run build && npm run verify:core && npm test"
+  },
+  "devDependencies": {
+    "@types/node": "^25.5.0",
+    "tsx": "^4.22.4",
+    "typescript": "^5.8.0"
+  }
+}

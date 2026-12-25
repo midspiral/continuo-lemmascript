@@ -1,0 +1,8 @@
+node_modules
+dist
+.tooling
+.DS_Store
+src/*.dfy.base
+src/*.dfy.gen
+_apalache-out
+DESIGN.bk.md

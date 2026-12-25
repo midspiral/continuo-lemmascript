@@ -1,0 +1,72 @@
+name: Verify
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  dafny-and-tests:
+    name: Dafny Proofs (Z3 4.16.0) & M1 Tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Setup Dafny
+        uses: dafny-lang/setup-dafny-action@v1
+        with:
+          dafny-version: '4.11.0'
+
+      - name: Setup Z3 4.16.0 (pinned solver for Dafny)
+        run: |
+          mkdir -p .tooling/z3
+          curl -fsSL -o /tmp/z3-4.16.0.zip https://github.com/Z3Prover/z3/releases/download/z3-4.16.0/z3-4.16.0-x64-glibc-2.39.zip
+          unzip -q /tmp/z3-4.16.0.zip -d .tooling/z3
+          rm -f /tmp/z3-4.16.0.zip
+          chmod +x .tooling/z3/z3-4.16.0-x64-glibc-2.39/bin/z3
+          .tooling/z3/z3-4.16.0-x64-glibc-2.39/bin/z3 --version
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          cache: npm
+
+      - name: Install library dependencies
+        run: npm ci
+
+      - uses: actions/checkout@v6
+        with:
+          repository: midspiral/LemmaScript
+          ref: main
+          path: .tooling/LemmaScript
+
+      - name: Build LemmaScript
+        working-directory: .tooling/LemmaScript
+        run: npm ci && npm run build
+
+      - name: Run build, Dafny verification, and tests
+        env:
+          LEMMASCRIPT_ROOT: ${{ github.workspace }}/.tooling/LemmaScript
+          DAFNY_SOLVER_PATH: ${{ github.workspace }}/.tooling/z3/z3-4.16.0-x64-glibc-2.39/bin/z3
+        run: npm run verify:all
+
+      - name: Ensure committed proof artifacts are clean and axiom-free
+        run: |
+          git diff --exit-code -- src/continuo.dfy proofs/continuo_laws.dfy
+          ! grep -En '\b(assume|axiom)\b' src/continuo.dfy proofs/continuo_laws.dfy
+
+      - name: Smoke-test plain Node ESM dist export
+        run: |
+          node --input-type=module -e 'import { createEngine, lit, ref, applyBatch, getNode } from "./dist/index.js"; const s0 = createEngine(); const b = applyBatch(s0, [{ id: "A", expr: lit({ tag: "Num", value: 7 }) }, { id: "B", expr: ref("A") }]); if (!b.ok) process.exit(1); const r = getNode(b.state, "B"); if (r.outcome.tag !== "Value" || r.outcome.value.tag !== "Num" || r.outcome.value.value !== 7) process.exit(1);'
