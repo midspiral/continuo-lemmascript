@@ -632,6 +632,171 @@ try {
     )
   }
 
+  // ── Test 9: P1 — Unsaved draft blocks Fill/Delete Row and cannot destroy other cells ──
+  {
+    const context = await browser.newContext()
+    const page = await context.newPage()
+    await page.goto(`${server.baseUrl}/?key=test-p1-draft-guard`)
+    await page.getByTestId("create-new-btn").click()
+    await page.getByTestId("sheet-grid").waitFor()
+
+    // Exact reviewer repro: A2 = 99, select blank A1, type 7 without committing
+    await setCell(page, "A2", "99")
+    assert.equal(await cellDisplay(page, "A2"), "99")
+    await page.getByTestId("cell-A1").click()
+    const input = page.getByTestId("formula-input")
+    await input.fill("7")
+
+    // Sheet-level commands must be disabled until the draft is committed or discarded
+    assert.equal(await page.getByTestId("fill-down-btn").isDisabled(), true)
+    assert.equal(await page.getByTestId("fill-btn").isDisabled(), true)
+    assert.equal(await page.getByTestId("fill-diag-btn").isDisabled(), true)
+    assert.equal(await page.getByTestId("delete-row-btn").isDisabled(), true)
+    assert.equal(await page.getByTestId("insert-row-btn").isDisabled(), true)
+    assert.equal(await page.getByTestId("delete-col-btn").isDisabled(), true)
+    assert.equal(await page.getByTestId("insert-col-btn").isDisabled(), true)
+    assert.equal(await page.getByTestId("undo-btn").isDisabled(), true)
+    assert.equal(await page.getByTestId("discard-draft-btn").isDisabled(), false)
+
+    // Even direct programmatic controller calls must refuse while draft is dirty
+    const bypassed = await page.evaluate(() => {
+      const ctrl = window.__continuoController
+      const fillOk = ctrl.submitFill({ row: 0, col: 0 }, { row: 1, col: 0 }, { row: 1, col: 0 })
+      ctrl.submitDeleteRows(0, 1)
+      return fillOk
+    })
+    assert.equal(bypassed, false)
+    assert.equal(await cellDisplay(page, "A2"), "99", "A2 must survive unsaved A1 draft")
+    assert.equal((await page.getByTestId("session-revision").innerText()).trim(), "rev 1")
+
+    // Reload: A2 must still be 99
+    await page.reload()
+    await page.getByTestId("sheet-grid").waitFor()
+    assert.equal(await cellDisplay(page, "A2"), "99")
+
+    // Discard draft -> Delete Row cleanly moves A2 (99) into A1 without stale draft overwrite
+    await page.getByTestId("cell-A1").click()
+    await input.fill("7")
+    await page.getByTestId("discard-draft-btn").click()
+    assert.equal(await input.inputValue(), "")
+    assert.equal(await page.getByTestId("delete-row-btn").isDisabled(), false)
+    await page.getByTestId("delete-row-btn").click()
+    assert.equal(await cellDisplay(page, "A1"), "99")
+    assert.equal(await input.inputValue(), "99")
+
+    // Commit draft -> Fill Down 1 fills the committed 7 into A2 cleanly
+    await setCell(page, "A1", "7")
+    await page.getByTestId("cell-A1").click()
+    await page.getByTestId("fill-down-btn").click()
+    assert.equal(await cellDisplay(page, "A2"), "7")
+    await page.reload()
+    await page.getByTestId("sheet-grid").waitFor()
+    assert.equal(await cellDisplay(page, "A2"), "7")
+
+    await context.close()
+    console.log("ok   browser 9: P1 unsaved draft blocks Fill/DeleteRow/Undo; Discard & Commit paths safe")
+  }
+
+  // ── Test 10: Viewport jump to populated cell A31 displays value without revision change ──
+  {
+    const context = await browser.newContext()
+    const page = await context.newPage()
+    await page.goto(`${server.baseUrl}/?key=test-viewport-jump`)
+    await page.getByTestId("create-new-btn").click()
+    await page.getByTestId("sheet-grid").waitFor()
+
+    const jump = page.getByTestId("jump-cell-input")
+    await jump.fill("A31")
+    await jump.press("Enter")
+    await setCell(page, "A31", "7")
+    assert.equal(await cellDisplay(page, "A31"), "7")
+
+    // Jump away to A1 (viewport shifts to R1-30), then jump back to A31 at the same revision
+    await jump.fill("A1")
+    await jump.press("Enter")
+    await jump.fill("A31")
+    await jump.press("Enter")
+    assert.equal(await cellDisplay(page, "A31"), "7", "jumping to off-screen A31 must populate grid cell")
+    assert.equal(await page.getByTestId("formula-input").inputValue(), "7")
+
+    // Reload (starts at R1-30 with rev 1) and jump straight to A31
+    await page.reload()
+    await page.getByTestId("sheet-grid").waitFor()
+    await jump.fill("A31")
+    await jump.press("Enter")
+    assert.equal(await cellDisplay(page, "A31"), "7", "post-reload jump to A31 must display 7")
+    assert.equal(await page.getByTestId("formula-input").inputValue(), "7")
+
+    await context.close()
+    console.log("ok   browser 10: viewport jump to off-screen populated A31 renders value immediately")
+  }
+
+  // ── Test 11: Out-of-bounds 2x2 paste at Z1000 rejects atomically (no partial commit) ──
+  {
+    const context = await browser.newContext()
+    const page = await context.newPage()
+    await page.goto(`${server.baseUrl}/?key=test-oob-paste`)
+    await page.getByTestId("create-new-btn").click()
+    await page.getByTestId("sheet-grid").waitFor()
+
+    const jump = page.getByTestId("jump-cell-input")
+    await jump.fill("Z1000")
+    await jump.press("Enter")
+    await setCell(page, "Z1000", "keep")
+    assert.equal(await cellDisplay(page, "Z1000"), "keep")
+    assert.equal((await page.getByTestId("session-revision").innerText()).trim(), "rev 1")
+
+    await page.evaluate(() => {
+      const el = document.querySelector('[data-testid="formula-input"]')
+      const dt = new DataTransfer()
+      dt.setData("text/plain", "1\t2\n3\t4")
+      el.dispatchEvent(new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true }))
+    })
+
+    await page.getByTestId("error-banner").waitFor()
+    assert.ok((await page.getByTestId("error-message").innerText()).includes("outside grid bounds"))
+    assert.equal((await page.getByTestId("session-revision").innerText()).trim(), "rev 1")
+    assert.equal(await cellDisplay(page, "Z1000"), "keep", "Z1000 must not be partially overwritten")
+
+    await page.reload()
+    await page.getByTestId("sheet-grid").waitFor()
+    await jump.fill("Z1000")
+    await jump.press("Enter")
+    assert.equal(await cellDisplay(page, "Z1000"), "keep")
+
+    await context.close()
+    console.log("ok   browser 11: out-of-bounds 2x2 paste at Z1000 rejects atomically without partial commit")
+  }
+
+  // ── Test 12: Denied `window.localStorage` getter enters Recovery Mode without crashing ──
+  {
+    const context = await browser.newContext()
+    const page = await context.newPage()
+    const pageErrors = []
+    page.on("pageerror", (err) => pageErrors.push(err.message))
+    await page.addInitScript(() => {
+      Object.defineProperty(window, "localStorage", {
+        configurable: true,
+        get() {
+          throw new DOMException(
+            "Failed to read the 'localStorage' property from 'Window': Access is denied for this document.",
+            "SecurityError",
+          )
+        },
+      })
+    })
+
+    await page.goto(`${server.baseUrl}/?key=test-denied-storage`)
+    await page.getByTestId("recovery-banner").waitFor()
+    assert.equal(pageErrors.length, 0, `expected zero uncaught page errors, got: ${pageErrors.join("; ")}`)
+    assert.equal((await page.getByTestId("session-status").innerText()).trim(), "recovery")
+    assert.ok((await page.getByTestId("recovery-reason").innerText()).includes("Access is denied"))
+    assert.equal(await page.getByTestId("create-new-btn").count(), 0)
+
+    await context.close()
+    console.log("ok   browser 12: denied window.localStorage getter enters Recovery Mode cleanly without crashing")
+  }
+
   console.log("\n=== Tested Chromium Environment Summary ===")
   console.log(JSON.stringify(metrics, null, 2))
 } finally {

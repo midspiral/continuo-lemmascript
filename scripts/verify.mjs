@@ -24,6 +24,7 @@ if (mode === "quint-run") {
       "witnessRedoAbsFlag",
       "witnessFailedSave",
       "witnessCorruptLoad",
+      "witnessReadErrorOnValidStorage",
       "witnessCrashAfterWrite",
       "witnessCrashBeforeWrite",
       "--max-steps=25",

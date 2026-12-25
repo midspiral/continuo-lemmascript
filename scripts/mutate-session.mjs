@@ -42,6 +42,10 @@ const REACHABILITY_PROBES = [
     description: "Corrupt stored record enters recovery while preserving stored bytes",
   },
   {
+    name: "witnessReadErrorOnValidStorage",
+    description: "Storage read error on a committed workbook enters recovery while preserving valid stored record",
+  },
+  {
     name: "witnessCrashAfterWrite",
     description: "Crash & reload after disk write committed but before SaveSucceeded ack",
   },
@@ -113,6 +117,23 @@ const INDIVIDUAL_MUTANTS = [
     replacement:
       "    // MUTANT M5: save a blank workbook after a parse error!\n" +
       '    storageKind\' = "valid",\n' +
+      "    storedRev' = 0,\n" +
+      "    storedProg' = EMPTY_PROG,\n" +
+      "    corruptPayloadId' = 0,",
+  },
+  {
+    id: "M6",
+    invariant: "FailedLoadPreservesStorageInv",
+    description: "Erase an existing valid stored workbook when a storage read error occurs",
+    target:
+      "    // Preserve existing stored record untouched on read error!\n" +
+      "    storageKind' = storageKind,\n" +
+      "    storedRev' = storedRev,\n" +
+      "    storedProg' = storedProg,\n" +
+      "    corruptPayloadId' = corruptPayloadId,",
+    replacement:
+      "    // MUTANT M6: erase stored workbook when a storage read fails!\n" +
+      '    storageKind\' = "empty",\n' +
       "    storedRev' = 0,\n" +
       "    storedProg' = EMPTY_PROG,\n" +
       "    corruptPayloadId' = 0,",

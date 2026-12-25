@@ -109,6 +109,8 @@ export function App() {
   const bounds = view.snapshot.sheet.bounds
   const isReady = view.snapshot.status === "ready"
   const isSaving = view.snapshot.isSaving
+  const hasPendingDraft = view.draft.dirty || view.isComposing
+  const canRunSheetCmd = isReady && !hasPendingDraft
 
   const handleSelectCell = useCallback(
     (coord: CellCoord) => {
@@ -166,14 +168,14 @@ export function App() {
   }
 
   const handleFillSubmit = () => {
-    if (!isReady) return
+    if (!canRunSheetCmd) return
     const parsed = parseRangeString(fillTargetText)
     if (!parsed) return
     controller.submitFill(activeCoord, parsed.start, parsed.end)
   }
 
   const handleFillDownOne = () => {
-    if (!isReady) return
+    if (!canRunSheetCmd) return
     const target: CellCoord = {
       row: Math.min(bounds.maxRows - 1, activeCoord.row + 1),
       col: activeCoord.col,
@@ -182,7 +184,7 @@ export function App() {
   }
 
   const handleFillDownRightOne = () => {
-    if (!isReady) return
+    if (!canRunSheetCmd) return
     const target: CellCoord = {
       row: Math.min(bounds.maxRows - 1, activeCoord.row + 1),
       col: Math.min(bounds.maxCols - 1, activeCoord.col + 1),
@@ -319,7 +321,7 @@ export function App() {
               <button
                 type="button"
                 data-testid="undo-btn"
-                disabled={!view.snapshot.canUndo}
+                disabled={!canRunSheetCmd || !view.snapshot.canUndo}
                 onClick={() => controller.submitUndo()}
               >
                 Undo
@@ -327,7 +329,7 @@ export function App() {
               <button
                 type="button"
                 data-testid="redo-btn"
-                disabled={!view.snapshot.canRedo}
+                disabled={!canRunSheetCmd || !view.snapshot.canRedo}
                 onClick={() => controller.submitRedo()}
               >
                 Redo
@@ -338,7 +340,7 @@ export function App() {
               <button
                 type="button"
                 data-testid="insert-row-btn"
-                disabled={!isReady}
+                disabled={!canRunSheetCmd}
                 onClick={() => controller.submitInsertRows(activeCoord.row, 1)}
               >
                 +Row
@@ -346,7 +348,7 @@ export function App() {
               <button
                 type="button"
                 data-testid="delete-row-btn"
-                disabled={!isReady}
+                disabled={!canRunSheetCmd}
                 onClick={() => controller.submitDeleteRows(activeCoord.row, 1)}
               >
                 -Row
@@ -354,7 +356,7 @@ export function App() {
               <button
                 type="button"
                 data-testid="insert-col-btn"
-                disabled={!isReady}
+                disabled={!canRunSheetCmd}
                 onClick={() => controller.submitInsertCols(activeCoord.col, 1)}
               >
                 +Col
@@ -362,7 +364,7 @@ export function App() {
               <button
                 type="button"
                 data-testid="delete-col-btn"
-                disabled={!isReady}
+                disabled={!canRunSheetCmd}
                 onClick={() => controller.submitDeleteCols(activeCoord.col, 1)}
               >
                 -Col
@@ -384,7 +386,7 @@ export function App() {
               <button
                 type="button"
                 data-testid="fill-btn"
-                disabled={!isReady}
+                disabled={!canRunSheetCmd}
                 onClick={handleFillSubmit}
               >
                 Fill
@@ -392,7 +394,7 @@ export function App() {
               <button
                 type="button"
                 data-testid="fill-down-btn"
-                disabled={!isReady}
+                disabled={!canRunSheetCmd}
                 onClick={handleFillDownOne}
               >
                 Fill Down 1
@@ -400,7 +402,7 @@ export function App() {
               <button
                 type="button"
                 data-testid="fill-diag-btn"
-                disabled={!isReady}
+                disabled={!canRunSheetCmd}
                 onClick={handleFillDownRightOne}
               >
                 Fill +1R,+1C
@@ -481,6 +483,14 @@ export function App() {
               onClick={() => controller.commitDraft()}
             >
               {isSaving ? "Saving…" : "Commit"}
+            </button>
+            <button
+              type="button"
+              data-testid="discard-draft-btn"
+              disabled={!view.draft.dirty || isSaving}
+              onClick={() => controller.revertDraft()}
+            >
+              Discard
             </button>
             <span className="draft-meta" data-testid="draft-meta">
               v{view.draft.version}

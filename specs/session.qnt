@@ -137,8 +137,11 @@ module sheet_session {
   var preSubmitRev: int
   var preSubmitUndo: List[str -> CellDef]
   var preSubmitRedo: List[str -> CellDef]
-  var hadCorruptLoad: bool
-  var initialCorruptId: int
+  var hadLoadFault: bool
+  var preFaultStorageKind: str
+  var preFaultStoredRev: int
+  var preFaultStoredProg: str -> CellDef
+  var preFaultCorruptId: int
   var lastEvent: str
   var lastBatchProg: str -> CellDef
 
@@ -172,8 +175,11 @@ module sheet_session {
     preSubmitRev' = 0,
     preSubmitUndo' = [],
     preSubmitRedo' = [],
-    hadCorruptLoad' = false,
-    initialCorruptId' = 0,
+    hadLoadFault' = false,
+    preFaultStorageKind' = "empty",
+    preFaultStoredRev' = 0,
+    preFaultStoredProg' = EMPTY_PROG,
+    preFaultCorruptId' = 0,
     lastEvent' = "init",
     lastBatchProg' = EMPTY_PROG,
   }
@@ -210,8 +216,11 @@ module sheet_session {
     preSubmitRev' = preSubmitRev,
     preSubmitUndo' = preSubmitUndo,
     preSubmitRedo' = preSubmitRedo,
-    hadCorruptLoad' = hadCorruptLoad,
-    initialCorruptId' = initialCorruptId,
+    hadLoadFault' = hadLoadFault,
+    preFaultStorageKind' = preFaultStorageKind,
+    preFaultStoredRev' = preFaultStoredRev,
+    preFaultStoredProg' = preFaultStoredProg,
+    preFaultCorruptId' = preFaultCorruptId,
     lastEvent' = "createNew",
     lastBatchProg' = lastBatchProg,
   }
@@ -257,8 +266,11 @@ module sheet_session {
         preSubmitRev' = committedRev,
         preSubmitUndo' = undoStack,
         preSubmitRedo' = redoStack,
-        hadCorruptLoad' = hadCorruptLoad,
-        initialCorruptId' = initialCorruptId,
+        hadLoadFault' = hadLoadFault,
+        preFaultStorageKind' = preFaultStorageKind,
+        preFaultStoredRev' = preFaultStoredRev,
+        preFaultStoredProg' = preFaultStoredProg,
+        preFaultCorruptId' = preFaultCorruptId,
         lastEvent' = "submitBatch",
         lastBatchProg' = candProg,
       }
@@ -309,8 +321,11 @@ module sheet_session {
       preSubmitRev' = committedRev,
       preSubmitUndo' = undoStack,
       preSubmitRedo' = redoStack,
-      hadCorruptLoad' = hadCorruptLoad,
-      initialCorruptId' = initialCorruptId,
+      hadLoadFault' = hadLoadFault,
+      preFaultStorageKind' = preFaultStorageKind,
+      preFaultStoredRev' = preFaultStoredRev,
+      preFaultStoredProg' = preFaultStoredProg,
+      preFaultCorruptId' = preFaultCorruptId,
       lastEvent' = "submitUndo",
       lastBatchProg' = lastBatchProg,
     }
@@ -357,8 +372,11 @@ module sheet_session {
       preSubmitRev' = committedRev,
       preSubmitUndo' = undoStack,
       preSubmitRedo' = redoStack,
-      hadCorruptLoad' = hadCorruptLoad,
-      initialCorruptId' = initialCorruptId,
+      hadLoadFault' = hadLoadFault,
+      preFaultStorageKind' = preFaultStorageKind,
+      preFaultStoredRev' = preFaultStoredRev,
+      preFaultStoredProg' = preFaultStoredProg,
+      preFaultCorruptId' = preFaultCorruptId,
       lastEvent' = "submitRedo",
       lastBatchProg' = lastBatchProg,
     }
@@ -397,8 +415,11 @@ module sheet_session {
     preSubmitRev' = preSubmitRev,
     preSubmitUndo' = preSubmitUndo,
     preSubmitRedo' = preSubmitRedo,
-    hadCorruptLoad' = hadCorruptLoad,
-    initialCorruptId' = initialCorruptId,
+    hadLoadFault' = hadLoadFault,
+    preFaultStorageKind' = preFaultStorageKind,
+    preFaultStoredRev' = preFaultStoredRev,
+    preFaultStoredProg' = preFaultStoredProg,
+    preFaultCorruptId' = preFaultCorruptId,
     lastEvent' = "diskWriteCommits",
     lastBatchProg' = lastBatchProg,
   }
@@ -441,8 +462,11 @@ module sheet_session {
       preSubmitRev' = preSubmitRev,
       preSubmitUndo' = preSubmitUndo,
       preSubmitRedo' = preSubmitRedo,
-      hadCorruptLoad' = hadCorruptLoad,
-      initialCorruptId' = initialCorruptId,
+      hadLoadFault' = hadLoadFault,
+      preFaultStorageKind' = preFaultStorageKind,
+      preFaultStoredRev' = preFaultStoredRev,
+      preFaultStoredProg' = preFaultStoredProg,
+      preFaultCorruptId' = preFaultCorruptId,
       lastEvent' = ev,
       lastBatchProg' = lastBatchProg,
     }
@@ -481,8 +505,11 @@ module sheet_session {
     preSubmitRev' = preSubmitRev,
     preSubmitUndo' = preSubmitUndo,
     preSubmitRedo' = preSubmitRedo,
-    hadCorruptLoad' = hadCorruptLoad,
-    initialCorruptId' = initialCorruptId,
+    hadLoadFault' = hadLoadFault,
+    preFaultStorageKind' = preFaultStorageKind,
+    preFaultStoredRev' = preFaultStoredRev,
+    preFaultStoredProg' = preFaultStoredProg,
+    preFaultCorruptId' = preFaultCorruptId,
     lastEvent' = "saveFailed",
     lastBatchProg' = lastBatchProg,
   }
@@ -524,8 +551,11 @@ module sheet_session {
       preSubmitRev' = preSubmitRev,
       preSubmitUndo' = preSubmitUndo,
       preSubmitRedo' = preSubmitRedo,
-      hadCorruptLoad' = hadCorruptLoad,
-      initialCorruptId' = initialCorruptId,
+      hadLoadFault' = hadLoadFault,
+      preFaultStorageKind' = preFaultStorageKind,
+      preFaultStoredRev' = preFaultStoredRev,
+      preFaultStoredProg' = preFaultStoredProg,
+      preFaultCorruptId' = preFaultCorruptId,
       lastEvent' = ev,
       lastBatchProg' = lastBatchProg,
     }
@@ -533,7 +563,7 @@ module sheet_session {
 
   // ── Action 9: Load encounters corrupt stored bytes -> preserve & recovery ──
   action loadCorruptStorage = all {
-    not(hadCorruptLoad),
+    not(hadLoadFault),
     status == "uninitialized" or status == "ready",
     // Model external corruption in storage before reload, then attempt load:
     // Session MUST preserve the corrupt bytes and enter recovery (never overwrite!)
@@ -566,14 +596,18 @@ module sheet_session {
     preSubmitRev' = preSubmitRev,
     preSubmitUndo' = preSubmitUndo,
     preSubmitRedo' = preSubmitRedo,
-    hadCorruptLoad' = true,
-    initialCorruptId' = CORRUPT_TAG,
+    hadLoadFault' = true,
+    preFaultStorageKind' = "corrupt",
+    preFaultStoredRev' = storedRev,
+    preFaultStoredProg' = storedProg,
+    preFaultCorruptId' = CORRUPT_TAG,
     lastEvent' = "loadCorrupt",
     lastBatchProg' = lastBatchProg,
   }
 
   // ── Action 10: Storage read error during load -> preserve & recovery ───────
   action loadReadError = all {
+    not(hadLoadFault),
     status == "uninitialized" or status == "ready",
     status' = "recovery",
     committedProg' = committedProg,
@@ -591,6 +625,7 @@ module sheet_session {
     nextReqId' = nextReqId,
     publishedRev' = publishedRev,
     publishedOutcomes' = publishedOutcomes,
+    // Preserve existing stored record untouched on read error!
     storageKind' = storageKind,
     storedRev' = storedRev,
     storedProg' = storedProg,
@@ -603,8 +638,11 @@ module sheet_session {
     preSubmitRev' = preSubmitRev,
     preSubmitUndo' = preSubmitUndo,
     preSubmitRedo' = preSubmitRedo,
-    hadCorruptLoad' = hadCorruptLoad,
-    initialCorruptId' = initialCorruptId,
+    hadLoadFault' = true,
+    preFaultStorageKind' = storageKind,
+    preFaultStoredRev' = storedRev,
+    preFaultStoredProg' = storedProg,
+    preFaultCorruptId' = corruptPayloadId,
     lastEvent' = "loadReadError",
     lastBatchProg' = lastBatchProg,
   }
@@ -624,6 +662,19 @@ module sheet_session {
     saveFailed,
     crashAndReloadValid,
     loadFault,
+  }
+
+  // History-focused trace profile (exact subset of `step` transitions without
+  // premature terminal load faults or history-clearing crashes, used as a second
+  // MBT pass so completed undo/redo & `$`-flag restoration paths get deep coverage).
+  action stepHistoryFocus = any {
+    createNew,
+    submitBatch,
+    submitUndo,
+    submitRedo,
+    diskWriteCommits,
+    saveSucceeded,
+    saveFailed,
   }
 
   // ── Five Named Safety Invariants (DESIGN.md §8 M4 Table) ───────────────────
@@ -656,12 +707,14 @@ module sheet_session {
       redoStack == preSubmitRedo
     )
 
-  // Row 5: A failed load preserves the stored record
+  // Row 5: A failed load (corrupt record OR storage read error) preserves the stored record
   val FailedLoadPreservesStorageInv: bool =
-    hadCorruptLoad implies (
+    hadLoadFault implies (
       status == "recovery" and
-      storageKind == "corrupt" and
-      corruptPayloadId == initialCorruptId
+      storageKind == preFaultStorageKind and
+      storedRev == preFaultStoredRev and
+      storedProg == preFaultStoredProg and
+      corruptPayloadId == preFaultCorruptId
     )
 
   val SessionSafetyInv: bool = all {
@@ -682,7 +735,9 @@ module sheet_session {
   val witnessFailedSave: bool =
     lastEvent == "saveFailed" and undoStack.length() > 0
   val witnessCorruptLoad: bool =
-    hadCorruptLoad and status == "recovery" and storageKind == "corrupt"
+    hadLoadFault and lastEvent == "loadCorrupt" and status == "recovery" and storageKind == "corrupt"
+  val witnessReadErrorOnValidStorage: bool =
+    hadLoadFault and lastEvent == "loadReadError" and status == "recovery" and storageKind == "valid" and storedRev > 0
   val witnessCrashAfterWrite: bool =
     lastEvent == "reloadedCommittedWrite"
   val witnessCrashBeforeWrite: bool =

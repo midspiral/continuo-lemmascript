@@ -57,6 +57,7 @@ export interface ControllerView {
   readonly session: SessionState
   readonly snapshot: ObserverSnapshot
   readonly draft: EditorDraft
+  readonly isComposing: boolean
   readonly rowOffset: number
   readonly colOffset: number
   readonly cells: ReadonlyMap<CellKey, CellRenderModel>
@@ -119,7 +120,7 @@ export interface StorageLike {
 
 export class BrowserSheetController {
   private readonly storageKey: string
-  private readonly storage: StorageLike
+  private readonly storage: StorageLike | undefined
   private saveDelayMs: number
   private session: SessionState
   private snapshot: ObserverSnapshot
@@ -133,6 +134,8 @@ export class BrowserSheetController {
   private pendingTimer: ReturnType<typeof setTimeout> | null = null
   private prevCellModels = new Map<CellKey, CellRenderModel>()
   private lastPublishedRevision: Revision = -1
+  private lastViewportRowOffset = -1
+  private lastViewportColOffset = -1
   private renderPulse = 0
   private view: ControllerView
   private readonly listeners = new Set<() => void>()
@@ -143,7 +146,9 @@ export class BrowserSheetController {
     saveDelayMs?: number
   }) {
     this.storageKey = options.storageKey
-    this.storage = options.storage ?? window.localStorage
+    // Resolve `window.localStorage` lazily inside try/catch so browsers that throw
+    // SecurityError on the `window.localStorage` getter enter recovery instead of crashing!
+    this.storage = options.storage
     this.saveDelayMs = Math.max(0, options.saveDelayMs ?? 0)
     this.session = createSession({ bounds: DEFAULT_GRID_BOUNDS, maxHistory: 100 })
     this.draft = {
@@ -154,6 +159,11 @@ export class BrowserSheetController {
     }
     this.snapshot = this.refreshSnapshotAndModels(true)
     this.view = this.buildView()
+  }
+
+  private resolveStorage(): StorageLike {
+    if (this.storage !== undefined) return this.storage
+    return window.localStorage
   }
 
   subscribe = (listener: () => void): (() => void) => {
@@ -187,7 +197,7 @@ export class BrowserSheetController {
   private loadFromStorage(): void {
     let raw: string | null = null
     try {
-      raw = this.storage.getItem(this.storageKey)
+      raw = this.resolveStorage().getItem(this.storageKey)
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
       this.dispatchSessionAction({ tag: "LoadFailed", error: msg }, false)
@@ -202,11 +212,17 @@ export class BrowserSheetController {
   }
 
   setComposing(active: boolean): void {
+    if (this.composing === active) return
     this.composing = active
+    this.emit()
   }
 
   isComposing(): boolean {
     return this.composing
+  }
+
+  private hasUncommittedDraft(): boolean {
+    return this.draft.dirty || this.composing
   }
 
   /** External refresh hook (for verifying observer updates do not clobber IME or dirty drafts). */
@@ -247,7 +263,13 @@ export class BrowserSheetController {
     }
     const sameCell = clamped.row === this.draft.coord.row && clamped.col === this.draft.coord.col
     if (sameCell) {
+      const prevRowOffset = this.rowOffset
+      const prevColOffset = this.colOffset
       this.ensureCoordVisible(clamped)
+      if (this.rowOffset !== prevRowOffset || this.colOffset !== prevColOffset) {
+        this.snapshot = this.refreshSnapshotAndModels(true)
+        this.emit()
+      }
       return true
     }
 
@@ -307,17 +329,20 @@ export class BrowserSheetController {
     const rows = parseTsvPaste(rawTsv)
     const bounds = this.session.committed.sheet.bounds
     const edits: CellEditInput[] = []
-    for (let r = 0; r < rows.length; r++) {
+    outer: for (let r = 0; r < rows.length; r++) {
       const targetRow = this.draft.coord.row + r
-      if (targetRow >= bounds.maxRows) break
       const cols = rows[r]
       for (let c = 0; c < cols.length; c++) {
         const targetCol = this.draft.coord.col + c
-        if (targetCol >= bounds.maxCols) break
         edits.push({
           coord: { row: targetRow, col: targetCol },
           input: cols[c],
         })
+        // Stop collecting once we include an out-of-bounds cell so `planSetCells`
+        // rejects the entire paste atomically instead of silently truncating or over-allocating!
+        if (targetRow >= bounds.maxRows || targetCol >= bounds.maxCols) {
+          break outer
+        }
       }
     }
     if (edits.length === 0) return false
@@ -331,7 +356,7 @@ export class BrowserSheetController {
   }
 
   submitFill(source: CellCoord, targetStart: CellCoord, targetEnd: CellCoord): boolean {
-    if (this.session.status !== "ready") return false
+    if (this.session.status !== "ready" || this.hasUncommittedDraft()) return false
     const action: SessionAction = {
       tag: "SubmitFill",
       source,
@@ -343,26 +368,32 @@ export class BrowserSheetController {
   }
 
   submitInsertRows(atRow: number, count = 1): void {
+    if (this.session.status !== "ready" || this.hasUncommittedDraft()) return
     this.dispatchSessionAction({ tag: "SubmitInsertRows", atRow, count }, true)
   }
 
   submitDeleteRows(atRow: number, count = 1): void {
+    if (this.session.status !== "ready" || this.hasUncommittedDraft()) return
     this.dispatchSessionAction({ tag: "SubmitDeleteRows", atRow, count }, true)
   }
 
   submitInsertCols(atCol: number, count = 1): void {
+    if (this.session.status !== "ready" || this.hasUncommittedDraft()) return
     this.dispatchSessionAction({ tag: "SubmitInsertCols", atCol, count }, true)
   }
 
   submitDeleteCols(atCol: number, count = 1): void {
+    if (this.session.status !== "ready" || this.hasUncommittedDraft()) return
     this.dispatchSessionAction({ tag: "SubmitDeleteCols", atCol, count }, true)
   }
 
   submitUndo(): void {
+    if (this.session.status !== "ready" || this.hasUncommittedDraft()) return
     this.dispatchSessionAction({ tag: "SubmitUndo" }, true)
   }
 
   submitRedo(): void {
+    if (this.session.status !== "ready" || this.hasUncommittedDraft()) return
     this.dispatchSessionAction({ tag: "SubmitRedo" }, true)
   }
 
@@ -477,7 +508,7 @@ export class BrowserSheetController {
   private executeWriteStorage(reqId: number, serialized: string): void {
     const finishWrite = () => {
       try {
-        this.storage.setItem(this.storageKey, serialized)
+        this.resolveStorage().setItem(this.storageKey, serialized)
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err)
         this.lastFailedAction = this.lastSubmittedAction
@@ -535,7 +566,18 @@ export class BrowserSheetController {
     const { state: nextSession, snapshot } = readSessionSnapshot(this.session, coords)
     this.session = nextSession
 
-    if (!forceRebuild && snapshot.revision === this.lastPublishedRevision && this.prevCellModels.size > 0) {
+    const activeKey = cellKey(this.draft.coord.row, this.draft.coord.col)
+    const viewportUnchanged =
+      this.rowOffset === this.lastViewportRowOffset &&
+      this.colOffset === this.lastViewportColOffset &&
+      this.prevCellModels.has(activeKey)
+
+    if (
+      !forceRebuild &&
+      viewportUnchanged &&
+      snapshot.revision === this.lastPublishedRevision &&
+      this.prevCellModels.size > 0
+    ) {
       return snapshot
     }
 
@@ -562,6 +604,8 @@ export class BrowserSheetController {
     }
     this.prevCellModels = nextModels
     this.lastPublishedRevision = snapshot.revision
+    this.lastViewportRowOffset = this.rowOffset
+    this.lastViewportColOffset = this.colOffset
     return snapshot
   }
 
@@ -570,6 +614,7 @@ export class BrowserSheetController {
       session: this.session,
       snapshot: this.snapshot,
       draft: this.draft,
+      isComposing: this.composing,
       rowOffset: this.rowOffset,
       colOffset: this.colOffset,
       cells: this.prevCellModels,
