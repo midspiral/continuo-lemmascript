@@ -606,63 +606,11 @@ lemma {:fuel evalExprRef, 0, 0} ActiveSubsetMonotonicity(
   ensures var r1 := evalExprRef(|program| - |active1|, expr, program, active1);
     var r2 := evalExprRef(|program| - |active2|, expr, program, active2);
     r2.outcome.Cycle? || (r2.outcome == r1.outcome && r2.reads_ == r1.reads_)
-  decreases |program| - |active1|, expr
 {
-  SetSubsetCard(active1, program.Keys);
-  SetSubsetCard(active2, program.Keys);
-  var rem1 := |program| - |active1|;
-  var rem2 := |program| - |active2|;
-  match expr {
-    case Lit(v) =>
-      MonoLitCase(rem1, rem2, v, program, active1, active2);
-    case Ref(id) =>
-      MonoRefPre(rem1, id, program, active1);
-      AllRefsDefinedAt(program, id);
-      if id !in active2 {
-        SetSubsetStrictCard(active2, program.Keys, id);
-        ActiveSubsetMonotonicity(program[id].expr, program, active1 + {id}, active2 + {id});
-      }
-      MonoRefCase(rem1, rem2, id, program, active1, active2);
-    case Add(left, right) =>
-      EvalExprRefAddValueSub(rem1, left, right, program, active1);
-      var l1 := evalExprRef(rem1, left, program, active1);
-      ActiveSubsetMonotonicity(left, program, active1, active2);
-      if !l1.outcome.value.Err? && l1.outcome.value.Num? {
-        ActiveSubsetMonotonicity(right, program, active1, active2);
-      }
-      MonoAddCase(rem1, rem2, left, right, program, active1, active2);
-    case Greater(left, right) =>
-      EvalExprRefGreaterValueSub(rem1, left, right, program, active1);
-      var l1 := evalExprRef(rem1, left, program, active1);
-      ActiveSubsetMonotonicity(left, program, active1, active2);
-      if !l1.outcome.value.Err? && l1.outcome.value.Num? {
-        ActiveSubsetMonotonicity(right, program, active1, active2);
-      }
-      MonoGreaterCase(rem1, rem2, left, right, program, active1, active2);
-    case If(test, yes, no) =>
-      EvalExprRefIfValueSub(rem1, test, yes, no, program, active1);
-      var t1 := evalExprRef(rem1, test, program, active1);
-      ActiveSubsetMonotonicity(test, program, active1, active2);
-      if !t1.outcome.value.Err? && t1.outcome.value.Bool? {
-        if t1.outcome.value.value_Bool {
-          ActiveSubsetMonotonicity(yes, program, active1, active2);
-        } else {
-          ActiveSubsetMonotonicity(no, program, active1, active2);
-        }
-      }
-      MonoIfCase(rem1, rem2, test, yes, no, program, active1, active2);
-    case IfError(tryExpr, fallback) =>
-      EvalExprRefIfErrorValueSub(rem1, tryExpr, fallback, program, active1);
-      var f1 := evalExprRef(rem1, tryExpr, program, active1);
-      ActiveSubsetMonotonicity(tryExpr, program, active1, active2);
-      if f1.outcome.value.Err? {
-        ActiveSubsetMonotonicity(fallback, program, active1, active2);
-      }
-      MonoIfErrorCase(rem1, rem2, tryExpr, fallback, program, active1, active2);
-  }
+  ActiveSubsetMonotonicityAny(expr, program, active1, active2);
 }
 
-lemma {:isolate_assertions} ReplayStepUnderActive(
+lemma ReplayStepUnderActive(
   expr: Expr,
   deps: seq<NodeId>,
   readVals: seq<Value>,
@@ -682,84 +630,8 @@ lemma {:isolate_assertions} ReplayStepUnderActive(
     var res := evalExprRef(|program| - |active|, expr, program, active);
     (res.outcome.Cycle? || (res.outcome == Outcome.Value(r.val) && res.reads_ == deps[pos..r.endPos])) &&
     ((exists j :: pos <= j < r.endPos && deps[j] in active) ==> res.outcome.Cycle?)
-  decreases expr
 {
-  SetSubsetCard(active, program.Keys);
-  var rem := |program| - |active|;
-  var r := EvalExprReplay(expr, deps, readVals, pos);
-  match expr {
-    case Lit(v) =>
-      assert deps[pos..pos] == [];
-    case Ref(id) =>
-      assert r.endPos == pos + 1 && deps[pos] == id;
-      assert deps[pos..pos + 1] == [id];
-      if id in active {
-        assert evalExprRef(rem, expr, program, active).outcome.Cycle?;
-      } else {
-        AllRefsDefinedAt(program, id);
-        SetSubsetStrictCard(active, program.Keys, id);
-        assert {id} <= active + {id} <= program.Keys;
-        assert evalFromScratch(program, id) == evalExprRef(|program| - 1, program[id].expr, program, {id}).outcome;
-        assert |{id}| == 1;
-        ActiveSubsetMonotonicity(program[id].expr, program, {id}, active + {id});
-      }
-    case Add(left, right) =>
-      var l := EvalExprReplay(left, deps, readVals, pos);
-      ReplayStepUnderActive(left, deps, readVals, pos, program, active);
-      var lres := evalExprRef(rem, left, program, active);
-      if lres.outcome.Cycle? {
-      } else if l.val.Err? || !l.val.Num? {
-      } else {
-        var rr := EvalExprReplay(right, deps, readVals, l.endPos);
-        ReplayStepUnderActive(right, deps, readVals, l.endPos, program, active);
-        var rres := evalExprRef(rem, right, program, active);
-        if rres.outcome.Value? {
-          assert deps[pos..l.endPos] + deps[l.endPos..rr.endPos] == deps[pos..rr.endPos];
-        }
-      }
-    case Greater(left, right) =>
-      var l := EvalExprReplay(left, deps, readVals, pos);
-      ReplayStepUnderActive(left, deps, readVals, pos, program, active);
-      var lres := evalExprRef(rem, left, program, active);
-      if lres.outcome.Cycle? {
-      } else if l.val.Err? || !l.val.Num? {
-      } else {
-        var rr := EvalExprReplay(right, deps, readVals, l.endPos);
-        ReplayStepUnderActive(right, deps, readVals, l.endPos, program, active);
-        var rres := evalExprRef(rem, right, program, active);
-        if rres.outcome.Value? {
-          assert deps[pos..l.endPos] + deps[l.endPos..rr.endPos] == deps[pos..rr.endPos];
-        }
-      }
-    case If(test, yes, no) =>
-      var t := EvalExprReplay(test, deps, readVals, pos);
-      ReplayStepUnderActive(test, deps, readVals, pos, program, active);
-      var tres := evalExprRef(rem, test, program, active);
-      if tres.outcome.Cycle? {
-      } else if t.val.Err? || !t.val.Bool? {
-      } else {
-        var br := if t.val.value_Bool then yes else no;
-        var b := EvalExprReplay(br, deps, readVals, t.endPos);
-        ReplayStepUnderActive(br, deps, readVals, t.endPos, program, active);
-        var bres := evalExprRef(rem, br, program, active);
-        if bres.outcome.Value? {
-          assert deps[pos..t.endPos] + deps[t.endPos..b.endPos] == deps[pos..b.endPos];
-        }
-      }
-    case IfError(tryExpr, fallback) =>
-      var first := EvalExprReplay(tryExpr, deps, readVals, pos);
-      ReplayStepUnderActive(tryExpr, deps, readVals, pos, program, active);
-      var fres := evalExprRef(rem, tryExpr, program, active);
-      if fres.outcome.Cycle? {
-      } else if first.val.Err? {
-        var fb := EvalExprReplay(fallback, deps, readVals, first.endPos);
-        ReplayStepUnderActive(fallback, deps, readVals, first.endPos, program, active);
-        var fbres := evalExprRef(rem, fallback, program, active);
-        if fbres.outcome.Value? {
-          assert deps[pos..first.endPos] + deps[first.endPos..fb.endPos] == deps[pos..fb.endPos];
-        }
-      }
-  }
+  ReplayStepUnderActiveAny(expr, deps, readVals, pos, program, active);
 }
 
 opaque ghost predicate NodeCyclesWhenContains(
@@ -788,7 +660,7 @@ lemma NodeCyclesWhenContainsAt(
   reveal NodeCyclesWhenContains();
 }
 
-lemma {:isolate_assertions} EvalExprRefCannotEnterCycleNode(
+lemma EvalExprRefCannotEnterCycleNode(
   expr: Expr,
   program: map<NodeId, Definition>,
   active: set<NodeId>,
@@ -804,64 +676,11 @@ lemma {:isolate_assertions} EvalExprRefCannotEnterCycleNode(
   requires evalExprRef(|program| - |active|, expr, program, active).outcome.Value?
   ensures evalExprRef(|program| - |active + {u}|, expr, program, active + {u})
        == evalExprRef(|program| - |active|, expr, program, active)
-  decreases |program| - |active|, expr
 {
-  SetSubsetCard(active, program.Keys);
-  SetSubsetStrictCard(active, program.Keys, u);
-  var rem1 := |program| - |active|;
-  var rem2 := |program| - |active + {u}|;
-  match expr {
-    case Lit(v) =>
-    case Ref(id) =>
-      assert id !in active;
-      AllRefsDefinedAt(program, id);
-      SetSubsetStrictCard(active, program.Keys, id);
-      if id == u {
-        NodeCyclesWhenContainsAt(program, u, d, active);
-        assert evalExprRef(rem1 - 1, program[u].expr, program, active + {u}).outcome.Cycle?;
-        assert false;
-      } else {
-        assert id !in active + {u};
-        SetSubsetStrictCard(active + {u}, program.Keys, id);
-        assert (active + {id}) + {u} == (active + {u}) + {id};
-        EvalExprRefCannotEnterCycleNode(program[id].expr, program, active + {id}, u, d);
-      }
-    case Add(left, right) =>
-      var l1 := evalExprRef(rem1, left, program, active);
-      assert l1.outcome.Value?;
-      EvalExprRefCannotEnterCycleNode(left, program, active, u, d);
-      if !l1.outcome.value.Err? && l1.outcome.value.Num? {
-        EvalExprRefCannotEnterCycleNode(right, program, active, u, d);
-      }
-    case Greater(left, right) =>
-      var l1 := evalExprRef(rem1, left, program, active);
-      assert l1.outcome.Value?;
-      EvalExprRefCannotEnterCycleNode(left, program, active, u, d);
-      if !l1.outcome.value.Err? && l1.outcome.value.Num? {
-        EvalExprRefCannotEnterCycleNode(right, program, active, u, d);
-      }
-    case If(test, yes, no) =>
-      var t1 := evalExprRef(rem1, test, program, active);
-      assert t1.outcome.Value?;
-      EvalExprRefCannotEnterCycleNode(test, program, active, u, d);
-      if !t1.outcome.value.Err? && t1.outcome.value.Bool? {
-        if t1.outcome.value.value_Bool {
-          EvalExprRefCannotEnterCycleNode(yes, program, active, u, d);
-        } else {
-          EvalExprRefCannotEnterCycleNode(no, program, active, u, d);
-        }
-      }
-    case IfError(tryExpr, fallback) =>
-      var f1 := evalExprRef(rem1, tryExpr, program, active);
-      assert f1.outcome.Value?;
-      EvalExprRefCannotEnterCycleNode(tryExpr, program, active, u, d);
-      if f1.outcome.value.Err? {
-        EvalExprRefCannotEnterCycleNode(fallback, program, active, u, d);
-      }
-  }
+  EvalExprRefCannotEnterCycleNodeAny(expr, program, active, u, d);
 }
 
-lemma {:isolate_assertions} ReplayExecutesExactChildren(
+lemma ReplayExecutesExactChildren(
   expr: Expr,
   deps: seq<NodeId>,
   readVals: seq<Value>,
@@ -884,52 +703,8 @@ lemma {:isolate_assertions} ReplayExecutesExactChildren(
   ensures var r := EvalExprReplay(expr, deps, readVals, pos);
     var res := evalExprRef(|program| - |active|, expr, program, active);
     res.outcome == Outcome.Value(r.val) && res.reads_ == deps[pos..r.endPos]
-  decreases expr
 {
-  SetSubsetCard(active, program.Keys);
-  var rem := |program| - |active|;
-  var r := EvalExprReplay(expr, deps, readVals, pos);
-  match expr {
-    case Lit(v) =>
-      assert deps[pos..pos] == [];
-    case Ref(id) =>
-      assert r.endPos == pos + 1 && deps[pos] == id;
-      assert deps[pos..pos + 1] == [id];
-      SetSubsetStrictCard(active, program.Keys, id);
-    case Add(left, right) =>
-      var l := EvalExprReplay(left, deps, readVals, pos);
-      ReplayExecutesExactChildren(left, deps, readVals, pos, program, active);
-      if !l.val.Err? && l.val.Num? {
-        var rr := EvalExprReplay(right, deps, readVals, l.endPos);
-        ReplayExecutesExactChildren(right, deps, readVals, l.endPos, program, active);
-        assert deps[pos..l.endPos] + deps[l.endPos..rr.endPos] == deps[pos..rr.endPos];
-      }
-    case Greater(left, right) =>
-      var l := EvalExprReplay(left, deps, readVals, pos);
-      ReplayExecutesExactChildren(left, deps, readVals, pos, program, active);
-      if !l.val.Err? && l.val.Num? {
-        var rr := EvalExprReplay(right, deps, readVals, l.endPos);
-        ReplayExecutesExactChildren(right, deps, readVals, l.endPos, program, active);
-        assert deps[pos..l.endPos] + deps[l.endPos..rr.endPos] == deps[pos..rr.endPos];
-      }
-    case If(test, yes, no) =>
-      var t := EvalExprReplay(test, deps, readVals, pos);
-      ReplayExecutesExactChildren(test, deps, readVals, pos, program, active);
-      if !t.val.Err? && t.val.Bool? {
-        var br := if t.val.value_Bool then yes else no;
-        var b := EvalExprReplay(br, deps, readVals, t.endPos);
-        ReplayExecutesExactChildren(br, deps, readVals, t.endPos, program, active);
-        assert deps[pos..t.endPos] + deps[t.endPos..b.endPos] == deps[pos..b.endPos];
-      }
-    case IfError(tryExpr, fallback) =>
-      var first := EvalExprReplay(tryExpr, deps, readVals, pos);
-      ReplayExecutesExactChildren(tryExpr, deps, readVals, pos, program, active);
-      if first.val.Err? {
-        var fb := EvalExprReplay(fallback, deps, readVals, first.endPos);
-        ReplayExecutesExactChildren(fallback, deps, readVals, first.endPos, program, active);
-        assert deps[pos..first.endPos] + deps[first.endPos..fb.endPos] == deps[pos..fb.endPos];
-      }
-  }
+  ReplayExecutesExactChildrenAny(expr, deps, readVals, pos, program, active);
 }
 
 lemma ProveNodeCyclesWhenContains(
@@ -980,41 +755,7 @@ lemma {:fuel evalExprRef, 0, 0} ReplayToFromScratch(
   ensures evalFromScratch(program, u) == Outcome.Value(val)
   ensures evalFromScratchDetail(program, u).reads_ == deps
 {
-  AllRefsDefinedAt(program, u);
-  forall j | 0 <= j < |deps|
-    ensures deps[j] != u
-    ensures |{u} + {deps[j]}| <= |program|
-    ensures evalExprRef(|program| - |{u} + {deps[j]}|, program[deps[j]].expr, program, {u} + {deps[j]}).outcome
-         == Outcome.Value(readVals[j])
-  {
-    var d := deps[j];
-    AllRefsDefinedAt(program, d);
-    ProveNodeCyclesWhenContains(program, u, deps, readVals, val, j);
-    if d == u {
-      SetSubsetCard({u}, program.Keys);
-      ReplayStepUnderActive(program[u].expr, deps, readVals, 0, program, {u});
-      assert d in {u};
-      assert |{u}| == 1;
-      assert ({} + {u}) == {u};
-      assert evalFromScratch(program, u) == evalExprRef(|program| - 1, program[u].expr, program, {u}).outcome;
-      assert evalFromScratch(program, u).Cycle?;
-      assert false;
-    } else {
-      SetSubsetCard({d}, program.Keys);
-      SetSubsetStrictCard({d}, program.Keys, u);
-      assert {d} <= program.Keys && d in {d} && u !in {d};
-      assert |{d}| == 1;
-      assert ({} + {d}) == {d};
-      assert evalFromScratch(program, d) == evalExprRef(|program| - 1, program[d].expr, program, {d}).outcome;
-      EvalExprRefCannotEnterCycleNode(program[d].expr, program, {d}, u, d);
-      assert {d} + {u} == {u} + {d};
-    }
-  }
-  SetSubsetCard({u}, program.Keys);
-  assert {u} <= program.Keys && |{u}| == 1;
-  assert ({} + {u}) == {u};
-  ReplayExecutesExactChildren(program[u].expr, deps, readVals, 0, program, {u});
-  assert deps[0..|deps|] == deps;
+  ReplayToFromScratchAny(program, u, deps, readVals, val);
 }
 
 // ── 4. Dependency-Closed, Timestamp-Sound Cache Invariant ────────────────────
@@ -2778,6 +2519,7 @@ lemma {:fuel evalExprRef, 0, 0} ReplayToFromScratchAny(
   requires forall j :: 0 <= j < |deps| ==>
     evalFromScratch(program, deps[j]) == Outcome.Value(readVals[j])
   ensures evalFromScratch(program, u) == Outcome.Value(val)
+  ensures evalFromScratchDetail(program, u).reads_ == deps
 {
   forall j | 0 <= j < |deps|
     ensures deps[j] != u

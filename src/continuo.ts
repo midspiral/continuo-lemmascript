@@ -200,7 +200,7 @@ function copyMemo(m: Memo): Memo {
     value: copyValue(m.value),
     changedAt: m.changedAt,
     verifiedAt: m.verifiedAt,
-    deps: copyNodeIds(m.deps),
+    deps: m.deps,
   }
 }
 
@@ -1321,7 +1321,7 @@ function readNodeIncFast(
               value: copyValue(existing.value),
               changedAt: existing.changedAt,
               verifiedAt: rev,
-              deps: copyNodeIds(existing.deps),
+              deps: existing.deps,
             }
             overlay.set(curNodeId, copyMemo(updatedMemo))
             curMemo = updatedMemo
@@ -1408,7 +1408,7 @@ function readNodeIncFast(
             value: copyValue(f.existing.value),
             changedAt: f.existing.changedAt,
             verifiedAt: rev,
-            deps: copyNodeIds(f.existing.deps),
+            deps: f.existing.deps,
           }
           overlay.set(f.parentId, copyMemo(updatedMemo))
           curMemo = updatedMemo

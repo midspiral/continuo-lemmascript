@@ -116,7 +116,7 @@ function copyNodeIds(xs: seq<NodeId>): (res: seq<NodeId>)
 function copyMemo(m: Memo): (res: Memo)
   ensures (res == m)
 {
-  Memo(copyValue(m.value), m.changedAt, m.verifiedAt, copyNodeIds(m.deps))
+  Memo(copyValue(m.value), m.changedAt, m.verifiedAt, m.deps)
 }
 
 function checkedAdd(a: int, b: int): Value
@@ -1235,10 +1235,9 @@ method readNodeIncFast(program: map<NodeId, Definition>, rev: Revision, baseMemo
             );
             active := (active - {curNodeId});
             var i_t10 := copyValue(existing.value.value);
-            var i_t11 := copyNodeIds(existing.value.deps);
-            var updatedMemo := Memo(i_t10, existing.value.changedAt, rev, i_t11);
-            var i_t12 := copyMemo(updatedMemo);
-            overlay := overlay[curNodeId := i_t12];
+            var updatedMemo := Memo(i_t10, existing.value.changedAt, rev, existing.value.deps);
+            var i_t11 := copyMemo(updatedMemo);
+            overlay := overlay[curNodeId := i_t11];
             MergeMemoMapsUpdate(baseMemos, oldOverlay, curNodeId, updatedMemo);
             assert active == preActive;
             curMemo := updatedMemo;
@@ -1338,11 +1337,10 @@ method readNodeIncFast(program: map<NodeId, Definition>, rev: Revision, baseMemo
                   program, rev
                 );
                 active := (active - {i_f_val.parentId});
-                var i_t13 := copyValue(i_f_val.existing.value);
-                var i_t14 := copyNodeIds(i_f_val.existing.deps);
-                var updatedMemo := Memo(i_t13, i_f_val.existing.changedAt, rev, i_t14);
-                var i_t15 := copyMemo(updatedMemo);
-                overlay := overlay[i_f_val.parentId := i_t15];
+                var i_t12 := copyValue(i_f_val.existing.value);
+                var updatedMemo := Memo(i_t12, i_f_val.existing.changedAt, rev, i_f_val.existing.deps);
+                var i_t13 := copyMemo(updatedMemo);
+                overlay := overlay[i_f_val.parentId := i_t13];
                 MergeMemoMapsUpdate(baseMemos, oldOverlay, i_f_val.parentId, updatedMemo);
                 curMemo := updatedMemo;
                 mode := 1;
@@ -1370,8 +1368,8 @@ method readNodeIncFast(program: map<NodeId, Definition>, rev: Revision, baseMemo
             ReadStats(defsExecuted, depsChecked, cacheHits, false, 0),
             program, rev
           );
-          var i_t16 := mergeMemoOverlay(baseMemos, overlay);
-          var merged := i_t16;
+          var i_t14 := mergeMemoOverlay(baseMemos, overlay);
+          var merged := i_t14;
           return IncRunResult.Ok(curMemo, merged, ReadStats(defsExecuted, depsChecked, cacheHits, false, peakFrames));
       }
     } else if (mode == 2) {
@@ -1424,15 +1422,15 @@ method readNodeIncFast(program: map<NodeId, Definition>, rev: Revision, baseMemo
               active := (active - {i_f_val.id});
               var i_branch4 := i_f_val.hasExisting;
               if i_branch4 {
-                var i_t17 := valueEq(curVal, i_f_val.existingValue);
-                i_branch4 := i_t17;
+                var i_t15 := valueEq(curVal, i_f_val.existingValue);
+                i_branch4 := i_t15;
               }
               var sameVal := i_branch4;
-              var i_t18 := copyValue(curVal);
-              var i_t19 := copyNodeIds(curReads);
-              var newMemo := Memo(i_t18, (if sameVal then i_f_val.existingChangedAt else rev), rev, i_t19);
-              var i_t20 := copyMemo(newMemo);
-              overlay := overlay[i_f_val.id := i_t20];
+              var i_t16 := copyValue(curVal);
+              var i_t17 := copyNodeIds(curReads);
+              var newMemo := Memo(i_t16, (if sameVal then i_f_val.existingChangedAt else rev), rev, i_t17);
+              var i_t18 := copyMemo(newMemo);
+              overlay := overlay[i_f_val.id := i_t18];
               MergeMemoMapsUpdate(baseMemos, oldOverlay, i_f_val.id, newMemo);
               defsExecuted := (defsExecuted + 1);
               curMemo := newMemo;
@@ -1483,11 +1481,11 @@ method readNodeIncFast(program: map<NodeId, Definition>, rev: Revision, baseMemo
                   if (!curVal.Num?) {
                     curVal := Err(ErrorCode.VALUE);
                   } else {
-                    var i_t21 := isSafeInt(i_f_val.leftVal);
-                    var i_branch5 := !(i_t21);
+                    var i_t19 := isSafeInt(i_f_val.leftVal);
+                    var i_branch5 := !(i_t19);
                     if !(i_branch5) {
-                      var i_t22 := isSafeInt(curVal.value_Num);
-                      i_branch5 := !(i_t22);
+                      var i_t20 := isSafeInt(curVal.value_Num);
+                      i_branch5 := !(i_t20);
                     }
                     if i_branch5 {
                       curVal := Err(ErrorCode.NUM);
@@ -1596,14 +1594,14 @@ method getNodeFast(state: EngineState, root: NodeId) returns (res: GetResult)
   ensures (res.stats.retried == getNode(state, root).stats.retried)
 {
   ReadNodeIncStatsNormal(2 * |state.program|, root, state.program, state.revision, state.memos, {});
-  var i_t23 := readNodeIncFast(state.program, state.revision, state.memos, root);
-  var attempt := i_t23;
+  var i_t21 := readNodeIncFast(state.program, state.revision, state.memos, root);
+  var attempt := i_t21;
   match attempt {
     case Ok(_, _, _) =>
       return GetResult(Outcome.Value(attempt.memo.value), EngineState(state.program, attempt.memos, state.revision), attempt.stats);
     case Abort(_) =>
-      var i_t24 := evalFromScratchFast(state.program, root);
-      var retry := i_t24;
+      var i_t22 := evalFromScratchFast(state.program, root);
+      var retry := i_t22;
       var peakFrames := (if (retry.peakFrames >= attempt.peakFrames) then retry.peakFrames else attempt.peakFrames);
       return GetResult(retry.outcome, state, ReadStats(0, 0, 0, true, peakFrames));
   }

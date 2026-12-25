@@ -425,3 +425,50 @@ test("M2 early-cutoff cost benchmark: 5,000-node chain downstream of B = Greater
 
   assert.ok(elapsedMs < 2000, `5k early-cutoff chain slow: ${elapsedMs}ms`)
 })
+
+test("M2 cache hits share completed dependency lists (no quadratic deps copying)", () => {
+  // 3-node program:
+  //   A = 1
+  //   B sums 8,000 refs to A (so B.deps has length 8,000)
+  //   C sums 8,000 refs to B (so reading C hits B's memo 7,999 times)
+  // Previously, copyMemo cloned B.deps on every cache hit (~64M array entries copied).
+  const N = 8_000
+  let sumA = ref("A")
+  let sumB = ref("B")
+  for (let i = 1; i < N; i++) {
+    sumA = add(sumA, ref("A"))
+    sumB = add(sumB, ref("B"))
+  }
+
+  let state = mustBatchFast(createEngine(), [
+    { id: "A", expr: litNum(1) },
+    { id: "B", expr: sumA },
+    { id: "C", expr: sumB },
+  ])
+
+  const t0 = performance.now()
+  const r1 = getNodeFast(state, "C")
+  const coldMs = performance.now() - t0
+  assert.deepEqual(r1.outcome, { tag: "Value", value: numVal(N * N) })
+  assert.equal(r1.stats.defsExecuted, 3)
+  assert.equal(r1.stats.cacheHits, 2 * (N - 1))
+  assert.equal(r1.stats.retried, false)
+  const bDepsRef = r1.state.memos.get("B")?.deps
+  const cDepsRef = r1.state.memos.get("C")?.deps
+  assert.equal(bDepsRef?.length, N)
+  assert.equal(cDepsRef?.length, N)
+
+  // Unrelated edit -> clean validation of C checks 8,000 deps (7,999 cache hits on B) and shares deps arrays
+  state = mustBatchFast(r1.state, [{ id: "Other", expr: litNum(7) }])
+  const t1 = performance.now()
+  const r2 = getNodeFast(state, "C")
+  const valMs = performance.now() - t1
+  assert.deepEqual(r2.outcome, { tag: "Value", value: numVal(N * N) })
+  assert.equal(r2.stats.defsExecuted, 0)
+  assert.equal(r2.stats.depsChecked, 2 * N)
+  assert.equal(r2.stats.cacheHits, 2 * (N - 1))
+  assert.equal(r2.state.memos.get("B")?.deps, bDepsRef)
+  assert.equal(r2.state.memos.get("C")?.deps, cDepsRef)
+
+  assert.ok(coldMs < 500 && valMs < 500, `8k cache hits slow: cold=${coldMs}ms val=${valMs}ms`)
+})
