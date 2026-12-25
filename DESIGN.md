@@ -125,9 +125,9 @@ At revision 2 of the opening example, the memo for `C` becomes `{value: 7, chang
 
 Validation follows reads from an earlier execution. Only the current program's demanded reads define a cycle. For the first implementation, if any active node is encountered during validation or evaluation, discard the overlay and retry the original root **once** with an empty active path and no prior memos.
 
-The retry follows the reference semantics using an explicit stack. It may share completed results within this read once that optimization has its own refinement proof. It publishes no memos. If a demanded read re-enters the active path, return `Cycle` immediately. A later edit can break the cycle, and the next request checks again. This costs an extra traversal on a retry and can repeat work across cyclic roots.
+The retry follows the reference semantics using an explicit stack. In M2, retry-local sharing (a transient per-retry result map discarded on return, never published to memos) is a planned refinement with its own equivalence proof to avoid exponential blowup on diamond-shaped graphs. It publishes no memos. If a demanded read re-enters the active path, return `Cycle` immediately. A later edit can break the cycle, and the next request checks again. This costs an extra traversal on a retry and can repeat work across cyclic roots.
 
-Never reuse an ID for an unrelated node while its old memos can survive. Initially, clear the whole cache on structural remapping or reload. Keep prior memos across ordinary definition edits so their stamps remain comparable. Reject revision overflow before publishing a change.
+Node identities are stable within a cache epoch: never reuse an ID for an unrelated node while its old memos can survive, and never evict an individual memo independently of its dependents. The cache maintains a **dependency-closure invariant**: every `id` present in any cached memo's `deps` is defined in the current program and has a memo in the cache. Keep prior memos across ordinary definition edits so their stamps remain comparable, and clear the whole cache on structural remapping, node removal or reload. Reject revision overflow before publishing a change.
 
 ## 5. What to prove
 
@@ -142,7 +142,7 @@ Equality includes the value tag, error code and `Cycle` outcome. The theorem qua
 The central proof is about reuse. A parent remembers an ordered list of reads. For the proof, associate each read with the value returned when the parent last ran. These values are proof data and need no runtime storage.
 
 1. **Replay.** If the definition is unchanged and each recorded read returns the same value, execution takes the same branches, performs the same reads and returns the same value.
-2. **Timestamps.** After validating a child, if its `changedAt` is no later than the parent's previous `verifiedAt`, its current value equals the value the parent read. Prove this across skipped revisions, equal-result recomputations and discarded attempts.
+2. **Cache closure and timestamps.** Maintain the dependency-closure invariant across stable node identities (every `d` in `memo.deps` is defined and present in the cache; no independent memo eviction; wholesale cache clear on structural remapping or node removal). After validating a child, if its `changedAt` is no later than the parent's previous `verifiedAt`, its current value equals the value the parent read. Prove this across skipped revisions, equal-result recomputations and discarded attempts.
 3. **Recomputation.** The new direct reads exactly match this execution. Keeping an old change timestamp preserves the timestamp property for callers. Updating the reads preserves it for future validations of this node.
 4. **Cycles and termination.** A fresh evaluation follows only demanded edges. Prove that an incremental attempt that returns normally cannot mask a demanded cycle, and that retry discards all speculative changes. An active path has at most as many distinct IDs as the program. Combine that bound with structural descent through expressions and finite read lists. The incremental attempt can restart at most once.
 5. **Stack safety.** Refine the recursive specification to explicit frames for expressions, node evaluation, validation and retry. Prove the iterative implementation returns the same outcome and commits the same memo updates for a given initial state and request. Test stack depth on the actual JavaScript runtime.
@@ -166,7 +166,7 @@ The same problem appears with mixed references. All four formulas below initiall
 | `=A$1` | `=B$1` |
 | `=$A$1` | `=$A$1` |
 
-Prove the fill rule per axis. Relative coordinates shift by the displacement and absolute coordinates stay fixed. An out-of-bounds target becomes `#REF!`. For overlapping fills, read the entire source from the pre-edit sheet.
+Prove the fill rule per axis. Relative coordinates shift by the signed displacement (supporting fills in any direction, including up or left) and absolute coordinates stay fixed. An out-of-bounds target becomes `#REF!`. For v0.1, fill copies a single source cell across a target range; for overlapping fills, read the source from the pre-edit sheet. Defer multi-cell rectangular tiling beyond v0.1.
 
 ### Structural edits have a different rule
 
@@ -174,7 +174,7 @@ Inserting a row above row 1 moves the original `A1` to `A2`. A formula pointing 
 
 For each surviving formula and each surviving target, prove that rewriting then resolving finds the moved target. A deleted single-cell target becomes `#REF!`. For a rectangular range, take the smallest rectangle containing the moved survivors. This includes new rows inserted strictly inside the old range, contracts a partially deleted range and yields `#REF!` when nothing survives. Reject an edit that would silently move populated cells outside the supported grid.
 
-For the first range operation, evaluate a bounded `SUM` in row-major order with checked addition starting at zero. Skip blanks, propagate ordinary errors and reject other nonnumeric values with `Err(VALUE)`. Stop on the first error. Define these rules in the reference evaluator before adding an optimized fold. Check the range limit before expanding it. Keep the source range intact for future edits.
+For the first range operation, evaluate a bounded `SUM` in row-major order with checked addition starting at zero. Skip blanks, propagate ordinary errors and intentionally reject other nonnumeric values (including text cells) with `Err(VALUE)`. This strict rule is a deliberate v0.1 policy, diverging from spreadsheets that ignore text inside ranges. Stop on the first error. Define these rules in the reference evaluator before adding an optimized fold. Check the range limit before expanding it. Keep the source range intact for future edits.
 
 Use static references for rewriting and formula inspection. Use actual reads for memo validation and cycle detection. An eventual `INDIRECT("A1")` must track address resolution as well as the target value. Inserting a blank first row changes the meaning of that string even if the former `A1` survives unchanged at `A2`. Defer computed addresses until this behavior is specified and tested.
 
@@ -203,13 +203,15 @@ Each milestone has a result that can be reviewed independently.
 
 ### M1 · Recursive engine and proof
 
+The primary acceptance criterion for M1 is the mechanized LemmaScript and Dafny proof of from-scratch equivalence (`get(state, k).outcome == EvalFromScratch(state.program, k)`) from §5, including the cache dependency-closure invariant and the explicit obligation that a normal, memo-reusing return cannot conceal a demanded cycle.
+
 Implement the reference semantics, incremental reads and the reuse proof in §5. Run the opening history with only `D` demanded, then with each of the 120 permutations of the five roots at every revision. Include a same-valued formula replacement, a diamond with a shared input, a self-reference in an untaken branch and a cycle that disappears after an edit.
 
 Use an independent TypeScript oracle on small generated programs. Vary both edits and requested roots, including long stretches without reading a changed input. Compare outcomes after each request, inspect direct reads after recomputation and retain failing seeds as small deterministic tests.
 
 ### M2 · Iterative engine and costs
 
-Prove the explicit-stack refinement before connecting the engine to a UI. Exercise a 10,000-node chain, deeply nested expressions, a deep cycle that later breaks and a 50,000-node batch. Avoid recursion and unbounded argument spreading on every path, including retry.
+Prove the explicit-stack refinement and retry-local sharing equivalence before connecting the engine to a UI. Exercise a 10,000-node chain, deeply nested expressions, a deep cycle that later breaks, a deep diamond-shaped dependency graph triggering retry (e.g. 30 levels deep) and a 50,000-node batch. Avoid recursion and unbounded argument spreading on every path, including retry.
 
 Measure definitions executed, dependencies checked, cache hits, retries, peak frames and elapsed time. Warm a 5,000-node chain downstream of `B = Greater(A, 0)`, change `A` from 1 to 2 and demand the tail. Require one execution of `B` and zero downstream formula executions. Report validation work even when the execution count is zero.
 
