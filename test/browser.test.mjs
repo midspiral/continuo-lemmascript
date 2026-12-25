@@ -797,6 +797,42 @@ try {
     console.log("ok   browser 12: denied window.localStorage getter enters Recovery Mode cleanly without crashing")
   }
 
+  // ── Test 13: Boundary fill guards at bottom row (A1000) and right edge (Z1) ──
+  {
+    const context = await browser.newContext()
+    const page = await context.newPage()
+    await page.goto(`${server.baseUrl}/?key=test-fill-boundary`)
+    await page.getByTestId("create-new-btn").click()
+    await page.getByTestId("sheet-grid").waitFor()
+
+    const jump = page.getByTestId("jump-cell-input")
+    await jump.fill("B1000")
+    await jump.press("Enter")
+    await setCell(page, "B1000", "99")
+    await jump.fill("A1000")
+    await jump.press("Enter")
+    await setCell(page, "A1000", "7")
+
+    // At the bottom row (A1000), both Fill Down 1 and Fill +1R,+1C must be disabled (never overwrite B1000!)
+    assert.equal(await page.getByTestId("fill-down-btn").isDisabled(), true)
+    assert.equal(await page.getByTestId("fill-diag-btn").isDisabled(), true)
+    assert.equal(await cellDisplay(page, "B1000"), "99")
+
+    // At the right edge (Z1), Fill +1R,+1C must be disabled while Fill Down 1 remains enabled
+    await jump.fill("Z2")
+    await jump.press("Enter")
+    await setCell(page, "Z2", "88")
+    await jump.fill("Z1")
+    await jump.press("Enter")
+    await setCell(page, "Z1", "5")
+    assert.equal(await page.getByTestId("fill-diag-btn").isDisabled(), true)
+    assert.equal(await page.getByTestId("fill-down-btn").isDisabled(), false)
+    assert.equal(await cellDisplay(page, "Z2"), "88")
+
+    await context.close()
+    console.log("ok   browser 13: boundary fill guards disable Fill Down / +1R,+1C at A1000 and Z1 without clobbering neighbors")
+  }
+
   console.log("\n=== Tested Chromium Environment Summary ===")
   console.log(JSON.stringify(metrics, null, 2))
 } finally {

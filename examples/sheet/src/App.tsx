@@ -111,6 +111,9 @@ export function App() {
   const isSaving = view.snapshot.isSaving
   const hasPendingDraft = view.draft.dirty || view.isComposing
   const canRunSheetCmd = isReady && !hasPendingDraft
+  const canFillDownOne = canRunSheetCmd && activeCoord.row + 1 < bounds.maxRows
+  const canFillDownRightOne =
+    canRunSheetCmd && activeCoord.row + 1 < bounds.maxRows && activeCoord.col + 1 < bounds.maxCols
 
   const handleSelectCell = useCallback(
     (coord: CellCoord) => {
@@ -175,19 +178,19 @@ export function App() {
   }
 
   const handleFillDownOne = () => {
-    if (!canRunSheetCmd) return
+    if (!canFillDownOne) return
     const target: CellCoord = {
-      row: Math.min(bounds.maxRows - 1, activeCoord.row + 1),
+      row: activeCoord.row + 1,
       col: activeCoord.col,
     }
     controller.submitFill(activeCoord, target, target)
   }
 
   const handleFillDownRightOne = () => {
-    if (!canRunSheetCmd) return
+    if (!canFillDownRightOne) return
     const target: CellCoord = {
-      row: Math.min(bounds.maxRows - 1, activeCoord.row + 1),
-      col: Math.min(bounds.maxCols - 1, activeCoord.col + 1),
+      row: activeCoord.row + 1,
+      col: activeCoord.col + 1,
     }
     controller.submitFill(activeCoord, target, target)
   }
@@ -394,7 +397,7 @@ export function App() {
               <button
                 type="button"
                 data-testid="fill-down-btn"
-                disabled={!canRunSheetCmd}
+                disabled={!canFillDownOne}
                 onClick={handleFillDownOne}
               >
                 Fill Down 1
@@ -402,7 +405,7 @@ export function App() {
               <button
                 type="button"
                 data-testid="fill-diag-btn"
-                disabled={!canRunSheetCmd}
+                disabled={!canFillDownRightOne}
                 onClick={handleFillDownRightOne}
               >
                 Fill +1R,+1C

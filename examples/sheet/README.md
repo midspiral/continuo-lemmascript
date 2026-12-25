@@ -36,7 +36,7 @@ Measured via headless Chromium (`159.0.8154.113`, macOS arm64) running against V
 | Single-click Redo of 1,000-cell paste | `49 ms` |
 | Full page reload & cold evaluation (1,001 cells) | `54 ms` |
 
-Storage and editor behavior verified in real Chromium (`12/12` scenarios):
+Storage and editor behavior verified in real Chromium (`13/13` scenarios):
 - **`QuotaExceededError` on edit or Undo:** committed cells, revision, undo/redo stacks, and the unsaved draft remain intact; clicking **Retry Save** once storage succeeds commits under a fresh revision and survives reload.
 - **Corrupt stored JSON & denied `localStorage` access:** enters Recovery Mode without crashing (including when accessing `window.localStorage` itself throws `SecurityError`), preserves exact raw bytes untouched, and refuses `CreateNew` on an occupied key.
 - **Uncommitted draft & boundary protection:** sheet-level commands (`Fill`, `+Row`/`-Row`, `+Col`/`-Col`, `Undo`/`Redo`) are disabled and guarded until an active draft is committed or discarded; out-of-bounds multi-cell pastes (e.g. `2 × 2` at `Z1000`) reject atomically with zero partial writes; jumping to off-screen populated cells refreshes the viewport immediately even at an unchanged revision.
