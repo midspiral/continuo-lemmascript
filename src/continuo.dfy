@@ -2,6 +2,26 @@
 
 datatype Option<T> = None | Some(value: T)
 
+method SetToSeq<T>(s: set<T>) returns (res: seq<T>)
+  ensures forall x :: x in s <==> x in res
+  ensures |res| == |s|
+  ensures forall i, j :: 0 <= i < j < |res| ==> res[i] != res[j]
+{
+  var remaining := s;
+  res := [];
+  while remaining != {}
+    invariant remaining <= s
+    invariant forall x :: x in res <==> (x in s && x !in remaining)
+    invariant |res| + |remaining| == |s|
+    invariant forall i, j :: 0 <= i < j < |res| ==> res[i] != res[j]
+    decreases remaining
+  {
+    var x :| x in remaining;
+    res := res + [x];
+    remaining := remaining - {x};
+  }
+}
+
 type NodeId = string
 
 type Revision = int
@@ -26,7 +46,9 @@ datatype BatchRejectReason = NONE | REVISION_OVERFLOW | UNDEFINED_REF | UNSAFE_N
 
 datatype BatchResult = BatchResult(ok: bool, reason: BatchRejectReason, state: EngineState)
 
-datatype ReadStats = ReadStats(defsExecuted: int, depsChecked: int, cacheHits: int, retried: bool)
+datatype ReadStats = ReadStats(defsExecuted: int, depsChecked: int, cacheHits: int, retried: bool, peakFrames: int)
+
+datatype RetryEvalResult = RetryEvalResult(outcome: Outcome, peakFrames: int)
 
 datatype GetResult = GetResult(outcome: Outcome, state: EngineState, stats: ReadStats)
 
@@ -37,6 +59,12 @@ datatype NodeIncResult = Ok(memo: Memo, staged: map<string, Memo>, stats: ReadSt
 datatype ValidateIncResult = Clean(staged: map<string, Memo>, stats: ReadStats) | Dirty(staged: map<string, Memo>, stats: ReadStats) | Abort
 
 datatype ExprIncResult = Ok(value: Value, reads_: seq<string>, staged: map<string, Memo>, stats: ReadStats) | Abort
+
+datatype RetryFrame = NodeDone(id: string) | AddRight(right: Expr) | AddFinish(leftVal: int) | GreaterRight(right: Expr) | GreaterFinish(leftVal: int) | IfBranch(yes: Expr, no: Expr) | IfErrorFallback(fallback: Expr)
+
+datatype IncFrame = ValidateDep(parentId: string, existing: Memo, idx: int) | FinishEval(id: string, hasExisting: bool, existingValue: Value, existingChangedAt: int) | IncRefDone(id: string, savedReads: seq<string>) | IncAddRight(right: Expr) | IncAddFinish(leftVal: int) | IncGreaterRight(right: Expr) | IncGreaterFinish(leftVal: int) | IncIfBranch(yes: Expr, no: Expr) | IncIfErrorFallback(fallback: Expr)
+
+datatype IncRunResult = Ok(memo: Memo, memos: map<string, Memo>, stats: ReadStats) | Abort(peakFrames: int)
 
 function isSafeInt(n: int): bool
 {
@@ -60,6 +88,35 @@ function valueEq(a: Value, b: Value): bool
 lemma valueEq_ensures(a: Value, b: Value)
   ensures (valueEq(a, b) <==> (a == b))
 {
+}
+
+function copyValue(v: Value): (res: Value)
+  ensures (res == v)
+{
+  match v {
+    case Num(i_v_value) =>
+      Num(i_v_value)
+    case Bool(i_v_value) =>
+      Bool(i_v_value)
+    case Str(i_v_value) =>
+      Str(i_v_value)
+    case Empty =>
+      Value.Empty
+    case Err(i_v_code) =>
+      Err(i_v_code)
+  }
+}
+
+function copyNodeIds(xs: seq<NodeId>): (res: seq<NodeId>)
+  ensures (res == xs)
+{
+  xs[0..]
+}
+
+function copyMemo(m: Memo): (res: Memo)
+  ensures (res == m)
+{
+  Memo(copyValue(m.value), m.changedAt, m.verifiedAt, copyNodeIds(m.deps))
 }
 
 function checkedAdd(a: int, b: int): Value
@@ -143,12 +200,12 @@ function memoDepsInProgramAt(staged: map<NodeId, Memo>, k: NodeId, program: map<
 
 function zeroStats(): ReadStats
 {
-  ReadStats(0, 0, 0, false)
+  ReadStats(0, 0, 0, false, 0)
 }
 
 function addStats(a: ReadStats, b: ReadStats): ReadStats
 {
-  ReadStats((a.defsExecuted + b.defsExecuted), (a.depsChecked + b.depsChecked), (a.cacheHits + b.cacheHits), (a.retried || b.retried))
+  ReadStats((a.defsExecuted + b.defsExecuted), (a.depsChecked + b.depsChecked), (a.cacheHits + b.cacheHits), (a.retried || b.retried), (if (a.peakFrames >= b.peakFrames) then a.peakFrames else b.peakFrames))
 }
 
 function evalExprRef(remaining: int, expr: Expr, program: map<NodeId, Definition>, active: set<NodeId>): RefEvalResult
@@ -158,14 +215,17 @@ function evalExprRef(remaining: int, expr: Expr, program: map<NodeId, Definition
     case Lit(i_expr_value) =>
       RefEvalResult(Outcome.Value(i_expr_value), [])
     case Ref(i_expr_id) =>
-      if ((i_expr_id in active) || (remaining == 0)) then
+      if (i_expr_id in active) then
         RefEvalResult(Outcome.Cycle, [i_expr_id])
       else
         if (i_expr_id in program) then
           var i_def_val := program[i_expr_id];
-          var nextActive := (active + {i_expr_id});
-          var inner := evalExprRef((remaining - 1), i_def_val.expr, program, nextActive);
-          RefEvalResult(inner.outcome, [i_expr_id])
+          if (remaining == 0) then
+            RefEvalResult(Outcome.Cycle, [i_expr_id])
+          else
+            var nextActive := (active + {i_expr_id});
+            var inner := evalExprRef((remaining - 1), i_def_val.expr, program, nextActive);
+            RefEvalResult(inner.outcome, [i_expr_id])
         else
           RefEvalResult(Outcome.Value(Err(ErrorCode.REF)), [i_expr_id])
     case Add(i_expr_left, i_expr_right) =>
@@ -344,7 +404,7 @@ function readNodeInc(rank: int, id: NodeId, program: map<NodeId, Definition>, re
     match existing {
       case Some(i_existing_val) =>
         if (i_existing_val.verifiedAt == rev) then
-          NodeIncResult.Ok(i_existing_val, staged, ReadStats(0, 0, 1, false))
+          NodeIncResult.Ok(i_existing_val, staged, ReadStats(0, 0, 1, false, 0))
         else
           if (rank < 2) then
             NodeIncResult.Abort
@@ -373,7 +433,7 @@ function readNodeInc(rank: int, id: NodeId, program: map<NodeId, Definition>, re
                             var sameVal_2 := valueEq(i_eres_3_value, i_existing_val.value);
                             var newMemo_3 := Memo(i_eres_3_value, (if sameVal_2 then i_existing_val.changedAt else rev), rev, i_eres_3_reads);
                             var nextStaged_3 := i_eres_3_staged[id := newMemo_3];
-                            var execStat_3 := ReadStats(1, 0, 0, false);
+                            var execStat_3 := ReadStats(1, 0, 0, false, 0);
                             NodeIncResult.Ok(newMemo_3, nextStaged_3, addStats(addStats(i_vres_stats, i_eres_3_stats), execStat_3))
                         }
                     }
@@ -386,7 +446,7 @@ function readNodeInc(rank: int, id: NodeId, program: map<NodeId, Definition>, re
                         var sameVal := valueEq(i_eres_2_value, i_existing_val.value);
                         var newMemo_2 := Memo(i_eres_2_value, (if sameVal then i_existing_val.changedAt else rev), rev, i_eres_2_reads);
                         var nextStaged_2 := i_eres_2_staged[id := newMemo_2];
-                        var execStat_2 := ReadStats(1, 0, 0, false);
+                        var execStat_2 := ReadStats(1, 0, 0, false, 0);
                         NodeIncResult.Ok(newMemo_2, nextStaged_2, addStats(i_eres_2_stats, execStat_2))
                     }
                 case None =>
@@ -397,7 +457,7 @@ function readNodeInc(rank: int, id: NodeId, program: map<NodeId, Definition>, re
                     case Ok(i_eres_value, i_eres_reads, i_eres_staged, i_eres_stats) =>
                       var newMemo := Memo(i_eres_value, rev, rev, i_eres_reads);
                       var nextStaged := i_eres_staged[id := newMemo];
-                      var execStat := ReadStats(1, 0, 0, false);
+                      var execStat := ReadStats(1, 0, 0, false, 0);
                       NodeIncResult.Ok(newMemo, nextStaged, addStats(i_eres_stats, execStat))
                   }
               }
@@ -431,7 +491,7 @@ function readNodeInc(rank: int, id: NodeId, program: map<NodeId, Definition>, re
                           var sameVal_2 := valueEq(i_eres_3_value, i_existing_val.value);
                           var newMemo_3 := Memo(i_eres_3_value, (if sameVal_2 then i_existing_val.changedAt else rev), rev, i_eres_3_reads);
                           var nextStaged_3 := i_eres_3_staged[id := newMemo_3];
-                          var execStat_3 := ReadStats(1, 0, 0, false);
+                          var execStat_3 := ReadStats(1, 0, 0, false, 0);
                           NodeIncResult.Ok(newMemo_3, nextStaged_3, addStats(addStats(i_vres_stats, i_eres_3_stats), execStat_3))
                       }
                   }
@@ -444,7 +504,7 @@ function readNodeInc(rank: int, id: NodeId, program: map<NodeId, Definition>, re
                       var sameVal := valueEq(i_eres_2_value, i_existing_val.value);
                       var newMemo_2 := Memo(i_eres_2_value, (if sameVal then i_existing_val.changedAt else rev), rev, i_eres_2_reads);
                       var nextStaged_2 := i_eres_2_staged[id := newMemo_2];
-                      var execStat_2 := ReadStats(1, 0, 0, false);
+                      var execStat_2 := ReadStats(1, 0, 0, false, 0);
                       NodeIncResult.Ok(newMemo_2, nextStaged_2, addStats(i_eres_2_stats, execStat_2))
                   }
               case None =>
@@ -455,7 +515,7 @@ function readNodeInc(rank: int, id: NodeId, program: map<NodeId, Definition>, re
                   case Ok(i_eres_value, i_eres_reads, i_eres_staged, i_eres_stats) =>
                     var newMemo := Memo(i_eres_value, rev, rev, i_eres_reads);
                     var nextStaged := i_eres_staged[id := newMemo];
-                    var execStat := ReadStats(1, 0, 0, false);
+                    var execStat := ReadStats(1, 0, 0, false, 0);
                     NodeIncResult.Ok(newMemo, nextStaged, addStats(i_eres_stats, execStat))
                 }
             }
@@ -479,7 +539,7 @@ function validateDepsInc(rank: int, remainingDeps: int, deps: seq<NodeId>, idx: 
       case Abort =>
         ValidateIncResult.Abort
       case Ok(i_childRes_memo, i_childRes_staged, i_childRes_stats) =>
-        var checkStat := ReadStats(0, 1, 0, false);
+        var checkStat := ReadStats(0, 1, 0, false, 0);
         var stepStats := addStats(i_childRes_stats, checkStat);
         if (i_childRes_memo.changedAt > parentVerifiedAt) then
           Dirty(i_childRes_staged, stepStats)
@@ -620,7 +680,7 @@ function getNode(state: EngineState, root: NodeId): GetResult
       GetResult(Outcome.Value(i_attempt_memo.value), EngineState(state.program, i_attempt_staged, state.revision), i_attempt_stats)
     case Abort =>
       var retryOutcome := evalFromScratch(state.program, root);
-      GetResult(retryOutcome, state, ReadStats(0, 0, 0, true))
+      GetResult(retryOutcome, state, ReadStats(0, 0, 0, true, 0))
   }
 }
 
@@ -629,3 +689,922 @@ const MAX_SAFE_INT: int := 9007199254740991
 const MIN_SAFE_INT: int := -9007199254740991
 
 const MAX_REVISION: int := 9007199254740991
+
+method exprNumsSafeFast(expr: Expr) returns (res: bool)
+  ensures (res == exprNumsSafe(expr))
+{
+  var stack := [expr];
+  while (|stack| > 0)
+    invariant AllExprsNumsSafe(stack) == exprNumsSafe(expr)
+    decreases StackExprSize(stack)
+  {
+    ghost var oldStack := stack;
+    StackExprSizePop(oldStack);
+    var cur := (if (|stack| > 0) then Some(stack[(|stack| - 1)]) else None);
+    stack := (if (|stack| > 0) then stack[0..(|stack| - 1)] else stack);
+    ghost var rest := stack;
+    assert rest == oldStack[..|oldStack| - 1];
+    match cur {
+      case Some(i_cur_val) =>
+        match i_cur_val {
+          case Lit(_) =>
+            var i_branch0 := i_cur_val.value.Num?;
+            if i_branch0 {
+              var i_t0 := isSafeInt(i_cur_val.value.value_Num);
+              i_branch0 := !(i_t0);
+            }
+            if i_branch0 {
+              assert !exprNumsSafe(i_cur_val);
+              assert !AllExprsNumsSafe(oldStack);
+              return false;
+            }
+            assert exprNumsSafe(i_cur_val);
+          case Ref(_) =>
+            assert exprNumsSafe(i_cur_val);
+
+          case Add(_, _) =>
+            StackExprSizePush(stack, i_cur_val.right);
+            stack := (stack + [i_cur_val.right]);
+            StackExprSizePush(stack, i_cur_val.left);
+            stack := (stack + [i_cur_val.left]);
+          case Greater(_, _) =>
+            StackExprSizePush(stack, i_cur_val.right);
+            stack := (stack + [i_cur_val.right]);
+            StackExprSizePush(stack, i_cur_val.left);
+            stack := (stack + [i_cur_val.left]);
+          case If(_, _, _) =>
+            StackExprSizePush(stack, i_cur_val.no);
+            stack := (stack + [i_cur_val.no]);
+            StackExprSizePush(stack, i_cur_val.yes);
+            stack := (stack + [i_cur_val.yes]);
+            StackExprSizePush(stack, i_cur_val.test);
+            stack := (stack + [i_cur_val.test]);
+          case IfError(_, _) =>
+            StackExprSizePush(stack, i_cur_val.fallback);
+            stack := (stack + [i_cur_val.fallback]);
+            StackExprSizePush(stack, i_cur_val.tryExpr);
+            stack := (stack + [i_cur_val.tryExpr]);
+        }
+      case None =>
+        return true;
+    }
+  }
+  return true;
+}
+
+method exprRefsDefinedFast(expr: Expr, program: map<NodeId, Definition>) returns (res: bool)
+  ensures (res == exprRefsDefined(expr, program))
+{
+  var stack := [expr];
+  while (|stack| > 0)
+    invariant AllExprsRefsDefined(stack, program) == exprRefsDefined(expr, program)
+    decreases StackExprSize(stack)
+  {
+    ghost var oldStack := stack;
+    StackExprSizePop(oldStack);
+    StackRefsDefinedPop(oldStack, program);
+    var cur := (if (|stack| > 0) then Some(stack[(|stack| - 1)]) else None);
+    stack := (if (|stack| > 0) then stack[0..(|stack| - 1)] else stack);
+    ghost var rest := stack;
+    assert rest == oldStack[..|oldStack| - 1];
+    match cur {
+      case Some(i_cur_val) =>
+        match i_cur_val {
+          case Lit(_) =>
+            assert exprRefsDefined(i_cur_val, program);
+
+          case Ref(_) =>
+            if !((i_cur_val.id in program)) {
+              assert !exprRefsDefined(i_cur_val, program);
+              assert !AllExprsRefsDefined(oldStack, program);
+              return false;
+            }
+            assert exprRefsDefined(i_cur_val, program);
+          case Add(_, _) =>
+            StackExprSizePush(stack, i_cur_val.right);
+            StackRefsDefinedPush(stack, i_cur_val.right, program);
+            stack := (stack + [i_cur_val.right]);
+            StackExprSizePush(stack, i_cur_val.left);
+            StackRefsDefinedPush(stack, i_cur_val.left, program);
+            stack := (stack + [i_cur_val.left]);
+          case Greater(_, _) =>
+            StackExprSizePush(stack, i_cur_val.right);
+            StackRefsDefinedPush(stack, i_cur_val.right, program);
+            stack := (stack + [i_cur_val.right]);
+            StackExprSizePush(stack, i_cur_val.left);
+            StackRefsDefinedPush(stack, i_cur_val.left, program);
+            stack := (stack + [i_cur_val.left]);
+          case If(_, _, _) =>
+            StackExprSizePush(stack, i_cur_val.no);
+            StackRefsDefinedPush(stack, i_cur_val.no, program);
+            stack := (stack + [i_cur_val.no]);
+            StackExprSizePush(stack, i_cur_val.yes);
+            StackRefsDefinedPush(stack, i_cur_val.yes, program);
+            stack := (stack + [i_cur_val.yes]);
+            StackExprSizePush(stack, i_cur_val.test);
+            StackRefsDefinedPush(stack, i_cur_val.test, program);
+            stack := (stack + [i_cur_val.test]);
+          case IfError(_, _) =>
+            StackExprSizePush(stack, i_cur_val.fallback);
+            StackRefsDefinedPush(stack, i_cur_val.fallback, program);
+            stack := (stack + [i_cur_val.fallback]);
+            StackExprSizePush(stack, i_cur_val.tryExpr);
+            StackRefsDefinedPush(stack, i_cur_val.tryExpr, program);
+            stack := (stack + [i_cur_val.tryExpr]);
+        }
+      case None =>
+        return true;
+    }
+  }
+  return true;
+}
+
+method applyBatchFast(state: EngineState, updates: seq<BatchUpdate>) returns (res: BatchResult)
+  ensures (res == applyBatch(state, updates))
+{
+  if (state.revision >= MAX_REVISION) {
+    return BatchResult(false, BatchRejectReason.REVISION_OVERFLOW, state);
+  }
+  var i := 0;
+  while (i < |updates|)
+    invariant (0 <= i)
+    invariant (i <= |updates|)
+    invariant updatesNumsSafe(updates, 0) == updatesNumsSafe(updates, i)
+    decreases (|updates| - i)
+  {
+    var i_t1 := exprNumsSafeFast(updates[i].expr);
+    UpdatesNumsSafeStep(updates, i);
+    if !(i_t1) {
+      return BatchResult(false, BatchRejectReason.UNSAFE_NUMBER, state);
+    }
+    i := (i + 1);
+  }
+  assert updatesNumsSafe(updates, 0);
+  var nextRev := (state.revision + 1);
+  var nextProgram := state.program;
+  var j := 0;
+  while (j < |updates|)
+    invariant (0 <= j)
+    invariant (j <= |updates|)
+    invariant installUpdates(nextProgram, updates, j, nextRev) == installUpdates(state.program, updates, 0, nextRev)
+    decreases (|updates| - j)
+  {
+    var u := updates[j];
+    nextProgram := nextProgram[u.id := Definition(u.expr, nextRev)];
+    j := (j + 1);
+  }
+  assert nextProgram == installUpdates(state.program, updates, 0, nextRev);
+  var k := 0;
+  while (k < |updates|)
+    invariant (0 <= k)
+    invariant (k <= |updates|)
+    invariant updatesRefsDefined(updates, 0, nextProgram) == updatesRefsDefined(updates, k, nextProgram)
+    decreases (|updates| - k)
+  {
+    var i_t2 := exprRefsDefinedFast(updates[k].expr, nextProgram);
+    UpdatesRefsDefinedStep(updates, k, nextProgram);
+    if !(i_t2) {
+      return BatchResult(false, BatchRejectReason.UNDEFINED_REF, state);
+    }
+    k := (k + 1);
+  }
+  assert updatesRefsDefined(updates, 0, nextProgram);
+  return BatchResult(true, BatchRejectReason.NONE, EngineState(nextProgram, state.memos, nextRev));
+}
+
+method resetProgramFast(updates: seq<BatchUpdate>, rev: Revision) returns (res: BatchResult)
+  requires (0 <= rev)
+  requires (rev <= MAX_REVISION)
+  ensures (res == resetProgram(updates, rev))
+{
+  var empty := EngineState(map[], map[], rev);
+  var i := 0;
+  while (i < |updates|)
+    invariant (0 <= i)
+    invariant (i <= |updates|)
+    invariant updatesNumsSafe(updates, 0) == updatesNumsSafe(updates, i)
+    decreases (|updates| - i)
+  {
+    var i_t3 := exprNumsSafeFast(updates[i].expr);
+    UpdatesNumsSafeStep(updates, i);
+    if !(i_t3) {
+      return BatchResult(false, BatchRejectReason.UNSAFE_NUMBER, empty);
+    }
+    i := (i + 1);
+  }
+  assert updatesNumsSafe(updates, 0);
+  var nextProgram: map<string, Definition> := map[];
+  var j := 0;
+  while (j < |updates|)
+    invariant (0 <= j)
+    invariant (j <= |updates|)
+    invariant installUpdates(nextProgram, updates, j, rev) == installUpdates(empty.program, updates, 0, rev)
+    decreases (|updates| - j)
+  {
+    var u := updates[j];
+    nextProgram := nextProgram[u.id := Definition(u.expr, rev)];
+    j := (j + 1);
+  }
+  assert nextProgram == installUpdates(empty.program, updates, 0, rev);
+  var k := 0;
+  while (k < |updates|)
+    invariant (0 <= k)
+    invariant (k <= |updates|)
+    invariant updatesRefsDefined(updates, 0, nextProgram) == updatesRefsDefined(updates, k, nextProgram)
+    decreases (|updates| - k)
+  {
+    var i_t4 := exprRefsDefinedFast(updates[k].expr, nextProgram);
+    UpdatesRefsDefinedStep(updates, k, nextProgram);
+    if !(i_t4) {
+      return BatchResult(false, BatchRejectReason.UNDEFINED_REF, empty);
+    }
+    k := (k + 1);
+  }
+  assert updatesRefsDefined(updates, 0, nextProgram);
+  return BatchResult(true, BatchRejectReason.NONE, EngineState(nextProgram, map[], rev));
+}
+
+method evalFromScratchFast(program: map<NodeId, Definition>, root: NodeId) returns (res: RetryEvalResult)
+  ensures (res.outcome == evalFromScratch(program, root))
+{
+  if (root in program) {
+    var i_rootDef_val := program[root];
+    if (|program| == 0) {
+      return RetryEvalResult(Outcome.Value(Err(ErrorCode.REF)), 0);
+    }
+    var active: set<string> := {};
+    active := (active + {root});
+    var shared: map<string, Value> := map[];
+    var rootFrame := NodeDone(root);
+    var frames := [rootFrame];
+    var peakFrames := 1;
+    var modeEval := true;
+    var curExpr := i_rootDef_val.expr;
+    var curVal := Value.Empty;
+    assert active == {root};
+    StepRetryInit(program, root, curVal);
+    while true
+      invariant RetryFramesValid(frames, active, program)
+      invariant EvalRetryState(modeEval, curExpr, curVal, frames, program, active, shared) == evalFromScratch(program, root)
+      decreases RetryStateSteps(modeEval, curExpr, curVal, frames, program, active, shared)
+    {
+      if (|frames| > peakFrames) {
+        peakFrames := |frames|;
+      }
+      if modeEval {
+        match curExpr {
+          case Lit(_) =>
+            curVal := curExpr.value;
+            modeEval := false;
+          case Ref(_) =>
+            var refId := curExpr.id;
+            if (refId in active) {
+              return RetryEvalResult(Outcome.Cycle, peakFrames);
+            }
+            if (refId in shared) {
+              var i_cached_val := shared[refId];
+              curVal := copyValue(i_cached_val);
+              modeEval := false;
+            } else if (refId in program) {
+              var i_def_val := program[refId];
+              SetSubsetStrictCard(active, program.Keys, refId);
+              RetryFramesPushNodeDone(frames, refId, active, program);
+              active := (active + {refId});
+              var nf := NodeDone(refId);
+              frames := (frames + [nf]);
+              curExpr := i_def_val.expr;
+            } else {
+              curVal := Err(ErrorCode.REF);
+              modeEval := false;
+            }
+          case Add(_, _) =>
+            var nf := AddRight(curExpr.right);
+            RetryFramesPushNonNode(frames, nf, active, program);
+            frames := (frames + [nf]);
+            curExpr := curExpr.left;
+          case Greater(_, _) =>
+            var nf := GreaterRight(curExpr.right);
+            RetryFramesPushNonNode(frames, nf, active, program);
+            frames := (frames + [nf]);
+            curExpr := curExpr.left;
+          case If(_, _, _) =>
+            var nf := IfBranch(curExpr.yes, curExpr.no);
+            RetryFramesPushNonNode(frames, nf, active, program);
+            frames := (frames + [nf]);
+            curExpr := curExpr.test;
+          case IfError(_, _) =>
+            var nf := IfErrorFallback(curExpr.fallback);
+            RetryFramesPushNonNode(frames, nf, active, program);
+            frames := (frames + [nf]);
+            curExpr := curExpr.tryExpr;
+        }
+      } else {
+        ghost var oldFrames := frames;
+        var f := (if (|frames| > 0) then Some(frames[(|frames| - 1)]) else None);
+        frames := (if (|frames| > 0) then frames[0..(|frames| - 1)] else frames);
+        match f {
+          case Some(i_f_val) =>
+            assert frames == oldFrames[..|oldFrames| - 1];
+            match i_f_val {
+              case NodeDone(_) =>
+                RetryFramesPopNodeDone(oldFrames, active, program);
+                active := (active - {i_f_val.id});
+                var i_t5 := copyValue(curVal);
+                shared := shared[i_f_val.id := i_t5];
+              case AddRight(_) =>
+                RetryFramesPopNonNode(oldFrames, active, program);
+                match curVal {
+                  case Err(_) =>
+
+                  case _ =>
+                    if (!curVal.Num?) {
+                      curVal := Err(ErrorCode.VALUE);
+                    } else {
+                      var nf := AddFinish(curVal.value_Num);
+                      RetryFramesPushNonNode(frames, nf, active, program);
+                      frames := (frames + [nf]);
+                      curExpr := i_f_val.right;
+                      modeEval := true;
+                    }
+                }
+              case AddFinish(_) =>
+                RetryFramesPopNonNode(oldFrames, active, program);
+                match curVal {
+                  case Err(_) =>
+
+                  case _ =>
+                    if (!curVal.Num?) {
+                      curVal := Err(ErrorCode.VALUE);
+                    } else {
+                      var i_t6 := isSafeInt(i_f_val.leftVal);
+                      var i_branch1 := !(i_t6);
+                      if !(i_branch1) {
+                        var i_t7 := isSafeInt(curVal.value_Num);
+                        i_branch1 := !(i_t7);
+                      }
+                      if i_branch1 {
+                        curVal := Err(ErrorCode.NUM);
+                      } else {
+                        curVal := checkedAdd(i_f_val.leftVal, curVal.value_Num);
+                      }
+                    }
+                }
+              case GreaterRight(_) =>
+                RetryFramesPopNonNode(oldFrames, active, program);
+                match curVal {
+                  case Err(_) =>
+
+                  case _ =>
+                    if (!curVal.Num?) {
+                      curVal := Err(ErrorCode.VALUE);
+                    } else {
+                      var nf := GreaterFinish(curVal.value_Num);
+                      RetryFramesPushNonNode(frames, nf, active, program);
+                      frames := (frames + [nf]);
+                      curExpr := i_f_val.right;
+                      modeEval := true;
+                    }
+                }
+              case GreaterFinish(_) =>
+                RetryFramesPopNonNode(oldFrames, active, program);
+                match curVal {
+                  case Err(_) =>
+
+                  case _ =>
+                    if (!curVal.Num?) {
+                      curVal := Err(ErrorCode.VALUE);
+                    } else {
+                      curVal := Bool((i_f_val.leftVal > curVal.value_Num));
+                    }
+                }
+              case IfBranch(_, _) =>
+                RetryFramesPopNonNode(oldFrames, active, program);
+                match curVal {
+                  case Err(_) =>
+
+                  case _ =>
+                    if (!curVal.Bool?) {
+                      curVal := Err(ErrorCode.VALUE);
+                    } else {
+                      curExpr := (if curVal.value_Bool then i_f_val.yes else i_f_val.no);
+                      modeEval := true;
+                    }
+                }
+              case IfErrorFallback(_) =>
+                RetryFramesPopNonNode(oldFrames, active, program);
+                match curVal {
+                  case Err(_) =>
+                    curExpr := i_f_val.fallback;
+                    modeEval := true;
+                  case _ =>
+
+                }
+            }
+          case None =>
+            return RetryEvalResult(Outcome.Value(curVal), peakFrames);
+        }
+      }
+    }
+  } else {
+    return RetryEvalResult(Outcome.Value(Err(ErrorCode.REF)), 0);
+  }
+}
+
+method mergeMemoOverlay(base: map<NodeId, Memo>, overlay: map<NodeId, Memo>) returns (res: map<NodeId, Memo>)
+  ensures res == MergeMemoMaps(base, overlay)
+{
+  if (|overlay| == 0) {
+    MergeMemoMapsEmpty(base);
+    return base;
+  }
+  var merged := base;
+  var i_k_keys := SetToSeq(overlay.Keys);
+  var i_k_idx := 0;
+  while i_k_idx < |i_k_keys|
+    invariant (0 <= i_k_idx)
+    invariant (i_k_idx <= |i_k_keys|)
+    invariant forall x :: x in merged <==> (x in base || x in i_k_keys[..i_k_idx])
+    invariant forall x :: x in i_k_keys[..i_k_idx] ==> x in overlay && merged[x] == overlay[x]
+    invariant forall x :: x in base && x !in i_k_keys[..i_k_idx] ==> merged[x] == base[x]
+  {
+    var k := i_k_keys[i_k_idx];
+    var v := overlay[k];
+    merged := merged[k := v];
+    i_k_idx := i_k_idx + 1;
+    assert i_k_keys[..i_k_idx] == i_k_keys[..i_k_idx - 1] + [k];
+  }
+  assert i_k_keys[..|i_k_keys|] == i_k_keys;
+  return merged;
+}
+
+method readNodeIncFast(program: map<NodeId, Definition>, rev: Revision, baseMemos: map<NodeId, Memo>, root: NodeId) returns (res: IncRunResult)
+  ensures var r := readNodeInc(2 * |program|, root, program, rev, baseMemos, {});
+    (res.Ok? <==> r.Ok?) &&
+    (res.Ok? ==>
+      res.memo == r.memo &&
+      res.memos == r.staged &&
+      !res.stats.retried &&
+      NormStats(res.stats) == NormStats(r.stats))
+{
+  var active: set<string> := {};
+  var overlay: map<string, Memo> := map[];
+  var frames: seq<IncFrame> := [];
+  var peakFrames := 0;
+  var defsExecuted := 0;
+  var depsChecked := 0;
+  var cacheHits := 0;
+  var mode := 0;
+  var curNodeId := root;
+  var curMemo := Memo(Value.Empty, 0, 0, []);
+  var curExpr := Lit(Value.Empty);
+  var curVal := Value.Empty;
+  var curReads: seq<NodeId> := [];
+  MergeMemoMapsEmpty(baseMemos);
+  StepIncInit(program, rev, baseMemos, root, curMemo, curExpr, curVal, curReads);
+  while true
+    invariant 0 <= mode <= 3
+    invariant IncFramesValid(frames, active, mode == 0 || mode == 1, program)
+    invariant EvalIncState(
+      mode, curNodeId, curMemo, curExpr, curVal, curReads,
+      frames, active, MergeMemoMaps(baseMemos, overlay),
+      ReadStats(defsExecuted, depsChecked, cacheHits, false, 0),
+      program, rev
+    ) == NormIncResult(readNodeInc(2 * |program|, root, program, rev, baseMemos, {}))
+    decreases IncStateSteps(
+      mode, curNodeId, curMemo, curExpr, curVal, curReads,
+      frames, active, MergeMemoMaps(baseMemos, overlay),
+      program, rev
+    )
+  {
+    ghost var oldFrames := frames;
+    ghost var oldOverlay := overlay;
+    if (|frames| > peakFrames) {
+      peakFrames := |frames|;
+    }
+    if (mode == 0) {
+      if (curNodeId in active) {
+        StepIncMode0Abort(
+          curNodeId, curMemo, curExpr, curVal, curReads,
+          oldFrames, active, MergeMemoMaps(baseMemos, oldOverlay),
+          ReadStats(defsExecuted, depsChecked, cacheHits, false, 0),
+          program, rev
+        );
+        return IncRunResult.Abort(peakFrames);
+      }
+      var overlayHit := (if curNodeId in overlay then Some(overlay[curNodeId]) else None);
+      var baseHit := (match overlayHit { case Some(i_overlayHit_val) => Option.None case None => (if curNodeId in baseMemos then Some(baseMemos[curNodeId]) else None) });
+      var i_branch3: Option<Memo> := *;
+      match overlayHit {
+        case Some(i_overlayHit_val) =>
+          var i_t8 := copyMemo(i_overlayHit_val);
+          i_branch3 := Option.Some(i_t8);
+        case None =>
+          var i_branch2: Option<Memo> := *;
+          match baseHit {
+            case Some(i_baseHit_val) =>
+              var i_t9 := copyMemo(i_baseHit_val);
+              i_branch2 := Option.Some(i_t9);
+            case None =>
+              i_branch2 := Option.None;
+          }
+          i_branch3 := i_branch2;
+      }
+      var existing := i_branch3;
+      assert existing == (if curNodeId in MergeMemoMaps(baseMemos, overlay) then Some(MergeMemoMaps(baseMemos, overlay)[curNodeId]) else None);
+      if ((match existing { case Some(_) => true case None => false }) && (existing.value.verifiedAt == rev)) {
+        StepIncMode0CacheHit(
+          curNodeId, existing.value, curMemo, curExpr, curVal, curReads,
+          oldFrames, active, MergeMemoMaps(baseMemos, oldOverlay),
+          ReadStats(defsExecuted, depsChecked, cacheHits, false, 0),
+          program, rev
+        );
+        cacheHits := (cacheHits + 1);
+        curMemo := existing.value;
+        mode := 1;
+      } else if (curNodeId in program) {
+        ghost var preActive := active;
+        var i_def_val := program[curNodeId];
+        active := (active + {curNodeId});
+        if ((match existing { case Some(_) => true case None => false }) && (i_def_val.editedAt <= existing.value.verifiedAt)) {
+          if (|existing.value.deps| == 0) {
+            StepIncMode0ZeroDeps(
+              curNodeId, existing.value, curMemo, curExpr, curVal, curReads,
+              oldFrames, preActive, MergeMemoMaps(baseMemos, oldOverlay),
+              ReadStats(defsExecuted, depsChecked, cacheHits, false, 0),
+              program, rev
+            );
+            active := (active - {curNodeId});
+            var i_t10 := copyValue(existing.value.value);
+            var i_t11 := copyNodeIds(existing.value.deps);
+            var updatedMemo := Memo(i_t10, existing.value.changedAt, rev, i_t11);
+            var i_t12 := copyMemo(updatedMemo);
+            overlay := overlay[curNodeId := i_t12];
+            MergeMemoMapsUpdate(baseMemos, oldOverlay, curNodeId, updatedMemo);
+            assert active == preActive;
+            curMemo := updatedMemo;
+            mode := 1;
+          } else {
+            StepIncMode0StartValidate(
+              curNodeId, existing.value, curMemo, curExpr, curVal, curReads,
+              oldFrames, preActive, MergeMemoMaps(baseMemos, oldOverlay),
+              ReadStats(defsExecuted, depsChecked, cacheHits, false, 0),
+              program, rev
+            );
+            var nf := ValidateDep(curNodeId, existing.value, 0);
+            frames := (frames + [nf]);
+            curNodeId := existing.value.deps[0];
+          }
+        } else {
+          match existing {
+            case Some(i_existing_val) =>
+              StepIncMode0StartEval(
+                curNodeId, true, i_existing_val.value, i_existing_val.changedAt,
+                curMemo, curExpr, curVal, curReads,
+                oldFrames, preActive, MergeMemoMaps(baseMemos, oldOverlay),
+                ReadStats(defsExecuted, depsChecked, cacheHits, false, 0),
+                program, rev
+              );
+              var nf := FinishEval(curNodeId, true, i_existing_val.value, i_existing_val.changedAt);
+              frames := (frames + [nf]);
+            case None =>
+              var emptyV := Value.Empty;
+              StepIncMode0StartEval(
+                curNodeId, false, emptyV, 0,
+                curMemo, curExpr, curVal, curReads,
+                oldFrames, preActive, MergeMemoMaps(baseMemos, oldOverlay),
+                ReadStats(defsExecuted, depsChecked, cacheHits, false, 0),
+                program, rev
+              );
+              var nf := FinishEval(curNodeId, false, emptyV, 0);
+              frames := (frames + [nf]);
+          }
+          curReads := [];
+          curExpr := i_def_val.expr;
+          mode := 2;
+        }
+      } else {
+        StepIncMode0Abort(
+          curNodeId, curMemo, curExpr, curVal, curReads,
+          oldFrames, active, MergeMemoMaps(baseMemos, oldOverlay),
+          ReadStats(defsExecuted, depsChecked, cacheHits, false, 0),
+          program, rev
+        );
+        return IncRunResult.Abort(peakFrames);
+      }
+    } else if (mode == 1) {
+      var f := (if (|frames| > 0) then Some(frames[(|frames| - 1)]) else None);
+      frames := (if (|frames| > 0) then frames[0..(|frames| - 1)] else frames);
+      match f {
+        case Some(i_f_val) =>
+          match i_f_val {
+            case ValidateDep(_, _, _) =>
+              depsChecked := (depsChecked + 1);
+              if (curMemo.changedAt > i_f_val.existing.verifiedAt) {
+                StepIncMode1ValidateDirty(
+                  i_f_val.parentId, i_f_val.existing, i_f_val.idx,
+                  curNodeId, curMemo, curExpr, curVal, curReads,
+                  oldFrames, active, MergeMemoMaps(baseMemos, oldOverlay),
+                  ReadStats(defsExecuted, depsChecked - 1, cacheHits, false, 0),
+                  program, rev
+                );
+                if (i_f_val.parentId in program) {
+                  var i_pDef_val := program[i_f_val.parentId];
+                  var nf := FinishEval(i_f_val.parentId, true, i_f_val.existing.value, i_f_val.existing.changedAt);
+                  frames := (frames + [nf]);
+                  curReads := [];
+                  curExpr := i_pDef_val.expr;
+                  mode := 2;
+                } else {
+                  return IncRunResult.Abort(peakFrames);
+                }
+              } else if ((i_f_val.idx + 1) < |i_f_val.existing.deps|) {
+                StepIncMode1ValidateNext(
+                  i_f_val.parentId, i_f_val.existing, i_f_val.idx,
+                  curNodeId, curMemo, curExpr, curVal, curReads,
+                  oldFrames, active, MergeMemoMaps(baseMemos, oldOverlay),
+                  ReadStats(defsExecuted, depsChecked - 1, cacheHits, false, 0),
+                  program, rev
+                );
+                var nf := ValidateDep(i_f_val.parentId, i_f_val.existing, (i_f_val.idx + 1));
+                frames := (frames + [nf]);
+                curNodeId := i_f_val.existing.deps[(i_f_val.idx + 1)];
+                mode := 0;
+              } else {
+                StepIncMode1ValidateLastClean(
+                  i_f_val.parentId, i_f_val.existing, i_f_val.idx,
+                  curNodeId, curMemo, curExpr, curVal, curReads,
+                  oldFrames, active, MergeMemoMaps(baseMemos, oldOverlay),
+                  ReadStats(defsExecuted, depsChecked - 1, cacheHits, false, 0),
+                  program, rev
+                );
+                active := (active - {i_f_val.parentId});
+                var i_t13 := copyValue(i_f_val.existing.value);
+                var i_t14 := copyNodeIds(i_f_val.existing.deps);
+                var updatedMemo := Memo(i_t13, i_f_val.existing.changedAt, rev, i_t14);
+                var i_t15 := copyMemo(updatedMemo);
+                overlay := overlay[i_f_val.parentId := i_t15];
+                MergeMemoMapsUpdate(baseMemos, oldOverlay, i_f_val.parentId, updatedMemo);
+                curMemo := updatedMemo;
+                mode := 1;
+              }
+            case IncRefDone(_, _) =>
+              StepIncMode1RefDone(
+                i_f_val.id, i_f_val.savedReads,
+                curNodeId, curMemo, curExpr, curVal, curReads,
+                oldFrames, active, MergeMemoMaps(baseMemos, oldOverlay),
+                ReadStats(defsExecuted, depsChecked, cacheHits, false, 0),
+                program, rev
+              );
+              var restored := i_f_val.savedReads;
+              restored := (restored + [i_f_val.id]);
+              curReads := restored;
+              curVal := copyValue(curMemo.value);
+              mode := 3;
+            case _ =>
+              return IncRunResult.Abort(peakFrames);
+          }
+        case None =>
+          StepIncMode1Done(
+            curNodeId, curMemo, curExpr, curVal, curReads,
+            oldFrames, active, MergeMemoMaps(baseMemos, oldOverlay),
+            ReadStats(defsExecuted, depsChecked, cacheHits, false, 0),
+            program, rev
+          );
+          var i_t16 := mergeMemoOverlay(baseMemos, overlay);
+          var merged := i_t16;
+          return IncRunResult.Ok(curMemo, merged, ReadStats(defsExecuted, depsChecked, cacheHits, false, peakFrames));
+      }
+    } else if (mode == 2) {
+      StepIncMode2Expr(
+        curNodeId, curMemo, curExpr, curVal, curReads,
+        oldFrames, active, MergeMemoMaps(baseMemos, oldOverlay),
+        ReadStats(defsExecuted, depsChecked, cacheHits, false, 0),
+        program, rev
+      );
+      match curExpr {
+        case Lit(_) =>
+          curVal := copyValue(curExpr.value);
+          mode := 3;
+        case Ref(_) =>
+          var nf := IncRefDone(curExpr.id, curReads);
+          frames := (frames + [nf]);
+          curNodeId := curExpr.id;
+          mode := 0;
+        case Add(_, _) =>
+          var nf := IncAddRight(curExpr.right);
+          frames := (frames + [nf]);
+          curExpr := curExpr.left;
+        case Greater(_, _) =>
+          var nf := IncGreaterRight(curExpr.right);
+          frames := (frames + [nf]);
+          curExpr := curExpr.left;
+        case If(_, _, _) =>
+          var nf := IncIfBranch(curExpr.yes, curExpr.no);
+          frames := (frames + [nf]);
+          curExpr := curExpr.test;
+        case IfError(_, _) =>
+          var nf := IncIfErrorFallback(curExpr.fallback);
+          frames := (frames + [nf]);
+          curExpr := curExpr.tryExpr;
+      }
+    } else {
+      var f := (if (|frames| > 0) then Some(frames[(|frames| - 1)]) else None);
+      frames := (if (|frames| > 0) then frames[0..(|frames| - 1)] else frames);
+      match f {
+        case Some(i_f_val) =>
+          match i_f_val {
+            case FinishEval(_, _, _, _) =>
+              StepIncMode3FinishEval(
+                i_f_val.id, i_f_val.hasExisting, i_f_val.existingValue, i_f_val.existingChangedAt,
+                curNodeId, curMemo, curExpr, curVal, curReads,
+                oldFrames, active, MergeMemoMaps(baseMemos, oldOverlay),
+                ReadStats(defsExecuted, depsChecked, cacheHits, false, 0),
+                program, rev
+              );
+              active := (active - {i_f_val.id});
+              var i_branch4 := i_f_val.hasExisting;
+              if i_branch4 {
+                var i_t17 := valueEq(curVal, i_f_val.existingValue);
+                i_branch4 := i_t17;
+              }
+              var sameVal := i_branch4;
+              var i_t18 := copyValue(curVal);
+              var i_t19 := copyNodeIds(curReads);
+              var newMemo := Memo(i_t18, (if sameVal then i_f_val.existingChangedAt else rev), rev, i_t19);
+              var i_t20 := copyMemo(newMemo);
+              overlay := overlay[i_f_val.id := i_t20];
+              MergeMemoMapsUpdate(baseMemos, oldOverlay, i_f_val.id, newMemo);
+              defsExecuted := (defsExecuted + 1);
+              curMemo := newMemo;
+              mode := 1;
+            case IncAddRight(_) =>
+              match curVal {
+                case Err(_) =>
+                  StepIncMode3AddRightShort(
+                    i_f_val.right, curNodeId, curMemo, curExpr, curVal, curReads,
+                    oldFrames, active, MergeMemoMaps(baseMemos, oldOverlay),
+                    ReadStats(defsExecuted, depsChecked, cacheHits, false, 0),
+                    program, rev
+                  );
+
+                case _ =>
+                  if (!curVal.Num?) {
+                    StepIncMode3AddRightShort(
+                      i_f_val.right, curNodeId, curMemo, curExpr, curVal, curReads,
+                      oldFrames, active, MergeMemoMaps(baseMemos, oldOverlay),
+                      ReadStats(defsExecuted, depsChecked, cacheHits, false, 0),
+                      program, rev
+                    );
+                    curVal := Err(ErrorCode.VALUE);
+                  } else {
+                    StepIncMode3AddRightNum(
+                      i_f_val.right, curNodeId, curMemo, curExpr, curVal, curReads,
+                      oldFrames, active, MergeMemoMaps(baseMemos, oldOverlay),
+                      ReadStats(defsExecuted, depsChecked, cacheHits, false, 0),
+                      program, rev
+                    );
+                    var nf := IncAddFinish(curVal.value_Num);
+                    frames := (frames + [nf]);
+                    curExpr := i_f_val.right;
+                    mode := 2;
+                  }
+              }
+            case IncAddFinish(_) =>
+              StepIncMode3AddFinish(
+                i_f_val.leftVal, curNodeId, curMemo, curExpr, curVal, curReads,
+                oldFrames, active, MergeMemoMaps(baseMemos, oldOverlay),
+                ReadStats(defsExecuted, depsChecked, cacheHits, false, 0),
+                program, rev
+              );
+              match curVal {
+                case Err(_) =>
+
+                case _ =>
+                  if (!curVal.Num?) {
+                    curVal := Err(ErrorCode.VALUE);
+                  } else {
+                    var i_t21 := isSafeInt(i_f_val.leftVal);
+                    var i_branch5 := !(i_t21);
+                    if !(i_branch5) {
+                      var i_t22 := isSafeInt(curVal.value_Num);
+                      i_branch5 := !(i_t22);
+                    }
+                    if i_branch5 {
+                      curVal := Err(ErrorCode.NUM);
+                    } else {
+                      curVal := checkedAdd(i_f_val.leftVal, curVal.value_Num);
+                    }
+                  }
+              }
+            case IncGreaterRight(_) =>
+              match curVal {
+                case Err(_) =>
+                  StepIncMode3GreaterRightShort(
+                    i_f_val.right, curNodeId, curMemo, curExpr, curVal, curReads,
+                    oldFrames, active, MergeMemoMaps(baseMemos, oldOverlay),
+                    ReadStats(defsExecuted, depsChecked, cacheHits, false, 0),
+                    program, rev
+                  );
+
+                case _ =>
+                  if (!curVal.Num?) {
+                    StepIncMode3GreaterRightShort(
+                      i_f_val.right, curNodeId, curMemo, curExpr, curVal, curReads,
+                      oldFrames, active, MergeMemoMaps(baseMemos, oldOverlay),
+                      ReadStats(defsExecuted, depsChecked, cacheHits, false, 0),
+                      program, rev
+                    );
+                    curVal := Err(ErrorCode.VALUE);
+                  } else {
+                    StepIncMode3GreaterRightNum(
+                      i_f_val.right, curNodeId, curMemo, curExpr, curVal, curReads,
+                      oldFrames, active, MergeMemoMaps(baseMemos, oldOverlay),
+                      ReadStats(defsExecuted, depsChecked, cacheHits, false, 0),
+                      program, rev
+                    );
+                    var nf := IncGreaterFinish(curVal.value_Num);
+                    frames := (frames + [nf]);
+                    curExpr := i_f_val.right;
+                    mode := 2;
+                  }
+              }
+            case IncGreaterFinish(_) =>
+              StepIncMode3GreaterFinish(
+                i_f_val.leftVal, curNodeId, curMemo, curExpr, curVal, curReads,
+                oldFrames, active, MergeMemoMaps(baseMemos, oldOverlay),
+                ReadStats(defsExecuted, depsChecked, cacheHits, false, 0),
+                program, rev
+              );
+              match curVal {
+                case Err(_) =>
+
+                case _ =>
+                  if (!curVal.Num?) {
+                    curVal := Err(ErrorCode.VALUE);
+                  } else {
+                    curVal := Bool((i_f_val.leftVal > curVal.value_Num));
+                  }
+              }
+            case IncIfBranch(_, _) =>
+              StepIncMode3IfBranch(
+                i_f_val.yes, i_f_val.no, curNodeId, curMemo, curExpr, curVal, curReads,
+                oldFrames, active, MergeMemoMaps(baseMemos, oldOverlay),
+                ReadStats(defsExecuted, depsChecked, cacheHits, false, 0),
+                program, rev
+              );
+              match curVal {
+                case Err(_) =>
+
+                case _ =>
+                  if (!curVal.Bool?) {
+                    curVal := Err(ErrorCode.VALUE);
+                  } else {
+                    curExpr := (if curVal.value_Bool then i_f_val.yes else i_f_val.no);
+                    mode := 2;
+                  }
+              }
+            case IncIfErrorFallback(_) =>
+              StepIncMode3IfErrorFallback(
+                i_f_val.fallback, curNodeId, curMemo, curExpr, curVal, curReads,
+                oldFrames, active, MergeMemoMaps(baseMemos, oldOverlay),
+                ReadStats(defsExecuted, depsChecked, cacheHits, false, 0),
+                program, rev
+              );
+              match curVal {
+                case Err(_) =>
+                  curExpr := i_f_val.fallback;
+                  mode := 2;
+                case _ =>
+
+              }
+            case _ =>
+              return IncRunResult.Abort(peakFrames);
+          }
+        case None =>
+          return IncRunResult.Abort(peakFrames);
+      }
+    }
+  }
+}
+
+method getNodeFast(state: EngineState, root: NodeId) returns (res: GetResult)
+  ensures (res.outcome == getNode(state, root).outcome)
+  ensures (res.state == getNode(state, root).state)
+  ensures (res.stats.defsExecuted == getNode(state, root).stats.defsExecuted)
+  ensures (res.stats.depsChecked == getNode(state, root).stats.depsChecked)
+  ensures (res.stats.cacheHits == getNode(state, root).stats.cacheHits)
+  ensures (res.stats.retried == getNode(state, root).stats.retried)
+{
+  ReadNodeIncStatsNormal(2 * |state.program|, root, state.program, state.revision, state.memos, {});
+  var i_t23 := readNodeIncFast(state.program, state.revision, state.memos, root);
+  var attempt := i_t23;
+  match attempt {
+    case Ok(_, _, _) =>
+      return GetResult(Outcome.Value(attempt.memo.value), EngineState(state.program, attempt.memos, state.revision), attempt.stats);
+    case Abort(_) =>
+      var i_t24 := evalFromScratchFast(state.program, root);
+      var retry := i_t24;
+      var peakFrames := (if (retry.peakFrames >= attempt.peakFrames) then retry.peakFrames else attempt.peakFrames);
+      return GetResult(retry.outcome, state, ReadStats(0, 0, 0, true, peakFrames));
+  }
+}

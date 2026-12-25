@@ -87,6 +87,12 @@ export interface ReadStats {
   readonly depsChecked: number
   readonly cacheHits: number
   readonly retried: boolean
+  readonly peakFrames: number
+}
+
+export interface RetryEvalResult {
+  readonly outcome: Outcome
+  readonly peakFrames: number
 }
 
 export interface GetResult {
@@ -113,6 +119,36 @@ type ExprIncResult =
   | { tag: "Ok"; value: Value; reads: NodeId[]; staged: ReadonlyMap<NodeId, Memo>; stats: ReadStats }
   | { tag: "Abort" }
 
+type RetryFrame =
+  | { tag: "NodeDone"; id: NodeId }
+  | { tag: "AddRight"; right: Expr }
+  | { tag: "AddFinish"; leftVal: number }
+  | { tag: "GreaterRight"; right: Expr }
+  | { tag: "GreaterFinish"; leftVal: number }
+  | { tag: "IfBranch"; yes: Expr; no: Expr }
+  | { tag: "IfErrorFallback"; fallback: Expr }
+
+type IncFrame =
+  | { tag: "ValidateDep"; parentId: NodeId; existing: Memo; idx: number }
+  | {
+      tag: "FinishEval"
+      id: NodeId
+      hasExisting: boolean
+      existingValue: Value
+      existingChangedAt: Revision
+    }
+  | { tag: "IncRefDone"; id: NodeId; savedReads: NodeId[] }
+  | { tag: "IncAddRight"; right: Expr }
+  | { tag: "IncAddFinish"; leftVal: number }
+  | { tag: "IncGreaterRight"; right: Expr }
+  | { tag: "IncGreaterFinish"; leftVal: number }
+  | { tag: "IncIfBranch"; yes: Expr; no: Expr }
+  | { tag: "IncIfErrorFallback"; fallback: Expr }
+
+type IncRunResult =
+  | { tag: "Ok"; memo: Memo; memos: ReadonlyMap<NodeId, Memo>; stats: ReadStats }
+  | { tag: "Abort"; peakFrames: number }
+
 // ═══════════════════════════════════════════════════════════════
 // Part 1: Values, Safe Integer Arithmetic & Well-Formedness
 // ═══════════════════════════════════════════════════════════════
@@ -133,6 +169,39 @@ export function valueEq(a: Value, b: Value): boolean {
   if (a.tag === "Empty" && b.tag === "Empty") return true
   if (a.tag === "Err" && b.tag === "Err") return a.code === b.code
   return false
+}
+
+//@ pure
+//@ inline-ensures
+function copyValue(v: Value): Value {
+  //@ verify
+  //@ ensures \result === v
+  if (v.tag === "Num") return { tag: "Num", value: v.value }
+  if (v.tag === "Bool") return { tag: "Bool", value: v.value }
+  if (v.tag === "Str") return { tag: "Str", value: v.value }
+  if (v.tag === "Empty") return { tag: "Empty" }
+  return { tag: "Err", code: v.code }
+}
+
+//@ pure
+//@ inline-ensures
+function copyNodeIds(xs: NodeId[]): NodeId[] {
+  //@ verify
+  //@ ensures \result === xs
+  return xs.slice(0)
+}
+
+//@ pure
+//@ inline-ensures
+function copyMemo(m: Memo): Memo {
+  //@ verify
+  //@ ensures \result === m
+  return {
+    value: copyValue(m.value),
+    changedAt: m.changedAt,
+    verifiedAt: m.verifiedAt,
+    deps: copyNodeIds(m.deps),
+  }
 }
 
 //@ pure
@@ -228,7 +297,7 @@ export function memoDepsInProgramAt(
 //@ pure
 export function zeroStats(): ReadStats {
   //@ verify
-  return { defsExecuted: 0, depsChecked: 0, cacheHits: 0, retried: false }
+  return { defsExecuted: 0, depsChecked: 0, cacheHits: 0, retried: false, peakFrames: 0 }
 }
 
 //@ pure
@@ -239,6 +308,7 @@ export function addStats(a: ReadStats, b: ReadStats): ReadStats {
     depsChecked: a.depsChecked + b.depsChecked,
     cacheHits: a.cacheHits + b.cacheHits,
     retried: a.retried || b.retried,
+    peakFrames: a.peakFrames >= b.peakFrames ? a.peakFrames : b.peakFrames,
   }
 }
 
@@ -259,12 +329,15 @@ export function evalExprRef(
     return { outcome: { tag: "Value", value: expr.value }, reads: [] }
   }
   if (expr.tag === "Ref") {
-    if (active.has(expr.id) || remaining === 0) {
+    if (active.has(expr.id)) {
       return { outcome: { tag: "Cycle" }, reads: [expr.id] }
     }
     const def = program.get(expr.id)
     if (def === undefined) {
       return { outcome: { tag: "Value", value: { tag: "Err", code: "REF" } }, reads: [expr.id] }
+    }
+    if (remaining === 0) {
+      return { outcome: { tag: "Cycle" }, reads: [expr.id] }
     }
     const nextActive = new Set(active).add(expr.id)
     const inner = evalExprRef(remaining - 1, def.expr, program, nextActive)
@@ -513,7 +586,7 @@ function readNodeInc(
       tag: "Ok",
       memo: existing,
       staged,
-      stats: { defsExecuted: 0, depsChecked: 0, cacheHits: 1, retried: false },
+      stats: { defsExecuted: 0, depsChecked: 0, cacheHits: 1, retried: false, peakFrames: 0 },
     }
   }
   if (rank < 2) {
@@ -563,7 +636,13 @@ function readNodeInc(
         deps: eres.reads,
       }
       const nextStaged = new Map(eres.staged).set(id, newMemo)
-      const execStat: ReadStats = { defsExecuted: 1, depsChecked: 0, cacheHits: 0, retried: false }
+      const execStat: ReadStats = {
+      defsExecuted: 1,
+      depsChecked: 0,
+      cacheHits: 0,
+      retried: false,
+      peakFrames: 0,
+    }
       return {
         tag: "Ok",
         memo: newMemo,
@@ -583,7 +662,13 @@ function readNodeInc(
       deps: eres.reads,
     }
     const nextStaged = new Map(eres.staged).set(id, newMemo)
-    const execStat: ReadStats = { defsExecuted: 1, depsChecked: 0, cacheHits: 0, retried: false }
+    const execStat: ReadStats = {
+      defsExecuted: 1,
+      depsChecked: 0,
+      cacheHits: 0,
+      retried: false,
+      peakFrames: 0,
+    }
     return {
       tag: "Ok",
       memo: newMemo,
@@ -602,7 +687,13 @@ function readNodeInc(
     deps: eres.reads,
   }
   const nextStaged = new Map(eres.staged).set(id, newMemo)
-  const execStat: ReadStats = { defsExecuted: 1, depsChecked: 0, cacheHits: 0, retried: false }
+  const execStat: ReadStats = {
+      defsExecuted: 1,
+      depsChecked: 0,
+      cacheHits: 0,
+      retried: false,
+      peakFrames: 0,
+    }
   return {
     tag: "Ok",
     memo: newMemo,
@@ -635,7 +726,13 @@ function validateDepsInc(
   if (childRes.tag === "Abort") {
     return { tag: "Abort" }
   }
-  const checkStat: ReadStats = { defsExecuted: 0, depsChecked: 1, cacheHits: 0, retried: false }
+  const checkStat: ReadStats = {
+    defsExecuted: 0,
+    depsChecked: 1,
+    cacheHits: 0,
+    retried: false,
+    peakFrames: 0,
+  }
   const stepStats = addStats(childRes.stats, checkStat)
   if (childRes.memo.changedAt > parentVerifiedAt) {
     return { tag: "Dirty", staged: childRes.staged, stats: stepStats }
@@ -836,6 +933,633 @@ export function getNode(state: EngineState, root: NodeId): GetResult {
   return {
     outcome: retryOutcome,
     state,
-    stats: { defsExecuted: 0, depsChecked: 0, cacheHits: 0, retried: true },
+    stats: { defsExecuted: 0, depsChecked: 0, cacheHits: 0, retried: true, peakFrames: 0 },
+  }
+}
+
+// ═══════════════════════════════════════════════════════════════
+// Part 5: M2 Stack-Safe Iterative Engine & Retry-Local Sharing
+// ═══════════════════════════════════════════════════════════════
+
+/** Stack-safe iterative safe-integer check proved equal to `exprNumsSafe`. */
+export function exprNumsSafeFast(expr: Expr): boolean {
+  //@ verify
+  //@ ensures \result === exprNumsSafe(expr)
+  const stack: Expr[] = [expr]
+  while (stack.length > 0) {
+    const cur = stack.pop()
+    if (cur === undefined) {
+      return true
+    }
+    if (cur.tag === "Lit") {
+      if (cur.value.tag === "Num" && !isSafeInt(cur.value.value)) {
+        return false
+      }
+    } else if (cur.tag === "Ref") {
+      // always safe
+    } else if (cur.tag === "Add") {
+      stack.push(cur.right)
+      stack.push(cur.left)
+    } else if (cur.tag === "Greater") {
+      stack.push(cur.right)
+      stack.push(cur.left)
+    } else if (cur.tag === "If") {
+      stack.push(cur.no)
+      stack.push(cur.yes)
+      stack.push(cur.test)
+    } else {
+      stack.push(cur.fallback)
+      stack.push(cur.tryExpr)
+    }
+  }
+  return true
+}
+
+/** Stack-safe iterative reference check proved equal to `exprRefsDefined`. */
+export function exprRefsDefinedFast(
+  expr: Expr,
+  program: ReadonlyMap<NodeId, Definition>,
+): boolean {
+  //@ verify
+  //@ ensures \result === exprRefsDefined(expr, program)
+  const stack: Expr[] = [expr]
+  while (stack.length > 0) {
+    const cur = stack.pop()
+    if (cur === undefined) {
+      return true
+    }
+    if (cur.tag === "Lit") {
+      // always defined
+    } else if (cur.tag === "Ref") {
+      if (!program.has(cur.id)) {
+        return false
+      }
+    } else if (cur.tag === "Add") {
+      stack.push(cur.right)
+      stack.push(cur.left)
+    } else if (cur.tag === "Greater") {
+      stack.push(cur.right)
+      stack.push(cur.left)
+    } else if (cur.tag === "If") {
+      stack.push(cur.no)
+      stack.push(cur.yes)
+      stack.push(cur.test)
+    } else {
+      stack.push(cur.fallback)
+      stack.push(cur.tryExpr)
+    }
+  }
+  return true
+}
+
+/** Stack-safe O(N + |updates|) batch installation proved equal to `applyBatch`. */
+export function applyBatchFast(state: EngineState, updates: BatchUpdate[]): BatchResult {
+  //@ verify
+  //@ ensures \result === applyBatch(state, updates)
+  if (state.revision >= MAX_REVISION) {
+    return { ok: false, reason: "REVISION_OVERFLOW", state }
+  }
+  let i = 0
+  while (i < updates.length) {
+    //@ invariant 0 <= i && i <= updates.length
+    //@ decreases updates.length - i
+    if (!exprNumsSafeFast(updates[i].expr)) {
+      return { ok: false, reason: "UNSAFE_NUMBER", state }
+    }
+    i = i + 1
+  }
+  const nextRev = state.revision + 1
+  const nextProgram = new Map<NodeId, Definition>(state.program)
+  let j = 0
+  while (j < updates.length) {
+    //@ invariant 0 <= j && j <= updates.length
+    //@ decreases updates.length - j
+    const u = updates[j]
+    nextProgram.set(u.id, { expr: u.expr, editedAt: nextRev })
+    j = j + 1
+  }
+  let k = 0
+  while (k < updates.length) {
+    //@ invariant 0 <= k && k <= updates.length
+    //@ decreases updates.length - k
+    if (!exprRefsDefinedFast(updates[k].expr, nextProgram)) {
+      return { ok: false, reason: "UNDEFINED_REF", state }
+    }
+    k = k + 1
+  }
+  return {
+    ok: true,
+    reason: "NONE",
+    state: {
+      program: nextProgram,
+      memos: state.memos,
+      revision: nextRev,
+    },
+  }
+}
+
+/** Stack-safe O(|updates|) program reset proved equal to `resetProgram`. */
+export function resetProgramFast(updates: BatchUpdate[], rev: Revision): BatchResult {
+  //@ verify
+  //@ requires 0 <= rev && rev <= MAX_REVISION
+  //@ ensures \result === resetProgram(updates, rev)
+  const empty: EngineState = {
+    program: new Map<NodeId, Definition>(),
+    memos: new Map<NodeId, Memo>(),
+    revision: rev,
+  }
+  let i = 0
+  while (i < updates.length) {
+    //@ invariant 0 <= i && i <= updates.length
+    //@ decreases updates.length - i
+    if (!exprNumsSafeFast(updates[i].expr)) {
+      return { ok: false, reason: "UNSAFE_NUMBER", state: empty }
+    }
+    i = i + 1
+  }
+  const nextProgram = new Map<NodeId, Definition>()
+  let j = 0
+  while (j < updates.length) {
+    //@ invariant 0 <= j && j <= updates.length
+    //@ decreases updates.length - j
+    const u = updates[j]
+    nextProgram.set(u.id, { expr: u.expr, editedAt: rev })
+    j = j + 1
+  }
+  let k = 0
+  while (k < updates.length) {
+    //@ invariant 0 <= k && k <= updates.length
+    //@ decreases updates.length - k
+    if (!exprRefsDefinedFast(updates[k].expr, nextProgram)) {
+      return { ok: false, reason: "UNDEFINED_REF", state: empty }
+    }
+    k = k + 1
+  }
+  return {
+    ok: true,
+    reason: "NONE",
+    state: {
+      program: nextProgram,
+      memos: new Map<NodeId, Memo>(),
+      revision: rev,
+    },
+  }
+}
+
+/**
+ * Stack-safe iterative retry evaluator with transient retry-local sharing
+ * (discarded on return, never published to memos), proved equal to `evalFromScratch`.
+ */
+export function evalFromScratchFast(
+  program: ReadonlyMap<NodeId, Definition>,
+  root: NodeId,
+): RetryEvalResult {
+  //@ verify
+  //@ ensures \result.outcome === evalFromScratch(program, root)
+  const rootDef = program.get(root)
+  if (rootDef === undefined || program.size === 0) {
+    return { outcome: { tag: "Value", value: { tag: "Err", code: "REF" } }, peakFrames: 0 }
+  }
+  const active = new Set<NodeId>()
+  active.add(root)
+  const shared = new Map<NodeId, Value>()
+  const rootFrame: RetryFrame = { tag: "NodeDone", id: root }
+  const frames: RetryFrame[] = [rootFrame]
+  let peakFrames = 1
+  let modeEval = true
+  let curExpr: Expr = rootDef.expr
+  let curVal: Value = { tag: "Empty" }
+
+  while (true) {
+    if (frames.length > peakFrames) {
+      peakFrames = frames.length
+    }
+    if (modeEval) {
+      if (curExpr.tag === "Lit") {
+        curVal = curExpr.value
+        modeEval = false
+      } else if (curExpr.tag === "Ref") {
+        const refId = curExpr.id
+        if (active.has(refId)) {
+          return { outcome: { tag: "Cycle" }, peakFrames }
+        }
+        const cached = shared.get(refId)
+        if (cached !== undefined) {
+          curVal = copyValue(cached)
+          modeEval = false
+        } else {
+          const def = program.get(refId)
+          if (def === undefined) {
+            curVal = { tag: "Err", code: "REF" }
+            modeEval = false
+          } else {
+            active.add(refId)
+            const nf: RetryFrame = { tag: "NodeDone", id: refId }
+            frames.push(nf)
+            curExpr = def.expr
+          }
+        }
+      } else if (curExpr.tag === "Add") {
+        const nf: RetryFrame = { tag: "AddRight", right: curExpr.right }
+        frames.push(nf)
+        curExpr = curExpr.left
+      } else if (curExpr.tag === "Greater") {
+        const nf: RetryFrame = { tag: "GreaterRight", right: curExpr.right }
+        frames.push(nf)
+        curExpr = curExpr.left
+      } else if (curExpr.tag === "If") {
+        const nf: RetryFrame = { tag: "IfBranch", yes: curExpr.yes, no: curExpr.no }
+        frames.push(nf)
+        curExpr = curExpr.test
+      } else {
+        const nf: RetryFrame = { tag: "IfErrorFallback", fallback: curExpr.fallback }
+        frames.push(nf)
+        curExpr = curExpr.tryExpr
+      }
+    } else {
+      const f = frames.pop()
+      if (f === undefined) {
+        return { outcome: { tag: "Value", value: curVal }, peakFrames }
+      }
+      if (f.tag === "NodeDone") {
+        active.delete(f.id)
+        shared.set(f.id, copyValue(curVal))
+      } else if (f.tag === "AddRight") {
+        if (curVal.tag === "Err") {
+          // propagate error
+        } else if (curVal.tag !== "Num") {
+          curVal = { tag: "Err", code: "VALUE" }
+        } else {
+          const nf: RetryFrame = { tag: "AddFinish", leftVal: curVal.value }
+          frames.push(nf)
+          curExpr = f.right
+          modeEval = true
+        }
+      } else if (f.tag === "AddFinish") {
+        if (curVal.tag === "Err") {
+          // propagate error
+        } else if (curVal.tag !== "Num") {
+          curVal = { tag: "Err", code: "VALUE" }
+        } else if (!isSafeInt(f.leftVal) || !isSafeInt(curVal.value)) {
+          curVal = { tag: "Err", code: "NUM" }
+        } else {
+          curVal = checkedAdd(f.leftVal, curVal.value)
+        }
+      } else if (f.tag === "GreaterRight") {
+        if (curVal.tag === "Err") {
+          // propagate error
+        } else if (curVal.tag !== "Num") {
+          curVal = { tag: "Err", code: "VALUE" }
+        } else {
+          const nf: RetryFrame = { tag: "GreaterFinish", leftVal: curVal.value }
+          frames.push(nf)
+          curExpr = f.right
+          modeEval = true
+        }
+      } else if (f.tag === "GreaterFinish") {
+        if (curVal.tag === "Err") {
+          // propagate error
+        } else if (curVal.tag !== "Num") {
+          curVal = { tag: "Err", code: "VALUE" }
+        } else {
+          curVal = { tag: "Bool", value: f.leftVal > curVal.value }
+        }
+      } else if (f.tag === "IfBranch") {
+        if (curVal.tag === "Err") {
+          // propagate error
+        } else if (curVal.tag !== "Bool") {
+          curVal = { tag: "Err", code: "VALUE" }
+        } else {
+          curExpr = curVal.value ? f.yes : f.no
+          modeEval = true
+        }
+      } else {
+        // IfErrorFallback: catches ordinary Err only
+        if (curVal.tag === "Err") {
+          curExpr = f.fallback
+          modeEval = true
+        }
+      }
+    }
+  }
+}
+
+/** Merge staged private overlay into base memos without mutating `base`. */
+function mergeMemoOverlay(
+  base: ReadonlyMap<NodeId, Memo>,
+  overlay: ReadonlyMap<NodeId, Memo>,
+): ReadonlyMap<NodeId, Memo> {
+  //@ verify
+  if (overlay.size === 0) {
+    return base
+  }
+  const merged = new Map<NodeId, Memo>(base)
+  for (const [k, v] of overlay) {
+    merged.set(k, v)
+  }
+  return merged
+}
+
+/**
+ * Stack-safe explicit-frame incremental pull with private overlay.
+ * Proved bit-for-bit equal to recursive `readNodeInc(2 * program.size, root, ...)`.
+ */
+function readNodeIncFast(
+  program: ReadonlyMap<NodeId, Definition>,
+  rev: Revision,
+  baseMemos: ReadonlyMap<NodeId, Memo>,
+  root: NodeId,
+): IncRunResult {
+  //@ verify
+  const active = new Set<NodeId>()
+  const overlay = new Map<NodeId, Memo>()
+  const frames: IncFrame[] = []
+  let peakFrames = 0
+  let defsExecuted = 0
+  let depsChecked = 0
+  let cacheHits = 0
+
+  // 0 = EnterNode, 1 = ReturnMemo, 2 = EvalExpr, 3 = ReturnVal
+  let mode = 0
+  let curNodeId: NodeId = root
+  let curMemo: Memo = { value: { tag: "Empty" }, changedAt: 0, verifiedAt: 0, deps: [] }
+  let curExpr: Expr = { tag: "Lit", value: { tag: "Empty" } }
+  let curVal: Value = { tag: "Empty" }
+  let curReads: NodeId[] = []
+
+  while (true) {
+    if (frames.length > peakFrames) {
+      peakFrames = frames.length
+    }
+    if (mode === 0) {
+      // EnterNode(curNodeId)
+      if (active.has(curNodeId)) {
+        return { tag: "Abort", peakFrames }
+      }
+      const overlayHit = overlay.get(curNodeId)
+      const baseHit = overlayHit === undefined ? baseMemos.get(curNodeId) : undefined
+      const existing =
+        overlayHit !== undefined
+          ? copyMemo(overlayHit)
+          : baseHit !== undefined
+            ? copyMemo(baseHit)
+            : undefined
+      if (existing !== undefined && existing.verifiedAt === rev) {
+        cacheHits = cacheHits + 1
+        curMemo = existing
+        mode = 1
+      } else {
+        const def = program.get(curNodeId)
+        if (def === undefined) {
+          return { tag: "Abort", peakFrames }
+        }
+        active.add(curNodeId)
+        if (existing !== undefined && def.editedAt <= existing.verifiedAt) {
+          if (existing.deps.length === 0) {
+            active.delete(curNodeId)
+            const updatedMemo: Memo = {
+              value: copyValue(existing.value),
+              changedAt: existing.changedAt,
+              verifiedAt: rev,
+              deps: copyNodeIds(existing.deps),
+            }
+            overlay.set(curNodeId, copyMemo(updatedMemo))
+            curMemo = updatedMemo
+            mode = 1
+          } else {
+            const nf: IncFrame = {
+              tag: "ValidateDep",
+              parentId: curNodeId,
+              existing,
+              idx: 0,
+            }
+            frames.push(nf)
+            curNodeId = existing.deps[0]
+          }
+        } else {
+          if (existing !== undefined) {
+            const nf: IncFrame = {
+              tag: "FinishEval",
+              id: curNodeId,
+              hasExisting: true,
+              existingValue: existing.value,
+              existingChangedAt: existing.changedAt,
+            }
+            frames.push(nf)
+          } else {
+            const emptyV: Value = { tag: "Empty" }
+            const nf: IncFrame = {
+              tag: "FinishEval",
+              id: curNodeId,
+              hasExisting: false,
+              existingValue: emptyV,
+              existingChangedAt: 0,
+            }
+            frames.push(nf)
+          }
+          curReads = []
+          curExpr = def.expr
+          mode = 2
+        }
+      }
+    } else if (mode === 1) {
+      // ReturnMemo(curMemo)
+      const f = frames.pop()
+      if (f === undefined) {
+        const merged = mergeMemoOverlay(baseMemos, overlay)
+        return {
+          tag: "Ok",
+          memo: curMemo,
+          memos: merged,
+          stats: { defsExecuted, depsChecked, cacheHits, retried: false, peakFrames },
+        }
+      }
+      if (f.tag === "ValidateDep") {
+        depsChecked = depsChecked + 1
+        if (curMemo.changedAt > f.existing.verifiedAt) {
+          const pDef = program.get(f.parentId)
+          if (pDef === undefined) {
+            return { tag: "Abort", peakFrames }
+          }
+          const nf: IncFrame = {
+            tag: "FinishEval",
+            id: f.parentId,
+            hasExisting: true,
+            existingValue: f.existing.value,
+            existingChangedAt: f.existing.changedAt,
+          }
+          frames.push(nf)
+          curReads = []
+          curExpr = pDef.expr
+          mode = 2
+        } else if (f.idx + 1 < f.existing.deps.length) {
+          const nf: IncFrame = {
+            tag: "ValidateDep",
+            parentId: f.parentId,
+            existing: f.existing,
+            idx: f.idx + 1,
+          }
+          frames.push(nf)
+          curNodeId = f.existing.deps[f.idx + 1]
+          mode = 0
+        } else {
+          active.delete(f.parentId)
+          const updatedMemo: Memo = {
+            value: copyValue(f.existing.value),
+            changedAt: f.existing.changedAt,
+            verifiedAt: rev,
+            deps: copyNodeIds(f.existing.deps),
+          }
+          overlay.set(f.parentId, copyMemo(updatedMemo))
+          curMemo = updatedMemo
+          mode = 1
+        }
+      } else if (f.tag === "IncRefDone") {
+        const restored = f.savedReads
+        restored.push(f.id)
+        curReads = restored
+        curVal = copyValue(curMemo.value)
+        mode = 3
+      } else {
+        return { tag: "Abort", peakFrames }
+      }
+    } else if (mode === 2) {
+      // EvalExpr(curExpr)
+      if (curExpr.tag === "Lit") {
+        curVal = copyValue(curExpr.value)
+        mode = 3
+      } else if (curExpr.tag === "Ref") {
+        const nf: IncFrame = { tag: "IncRefDone", id: curExpr.id, savedReads: curReads }
+        frames.push(nf)
+        curNodeId = curExpr.id
+        mode = 0
+      } else if (curExpr.tag === "Add") {
+        const nf: IncFrame = { tag: "IncAddRight", right: curExpr.right }
+        frames.push(nf)
+        curExpr = curExpr.left
+      } else if (curExpr.tag === "Greater") {
+        const nf: IncFrame = { tag: "IncGreaterRight", right: curExpr.right }
+        frames.push(nf)
+        curExpr = curExpr.left
+      } else if (curExpr.tag === "If") {
+        const nf: IncFrame = { tag: "IncIfBranch", yes: curExpr.yes, no: curExpr.no }
+        frames.push(nf)
+        curExpr = curExpr.test
+      } else {
+        const nf: IncFrame = { tag: "IncIfErrorFallback", fallback: curExpr.fallback }
+        frames.push(nf)
+        curExpr = curExpr.tryExpr
+      }
+    } else {
+      // ReturnVal(curVal)
+      const f = frames.pop()
+      if (f === undefined) {
+        return { tag: "Abort", peakFrames }
+      }
+      if (f.tag === "FinishEval") {
+        active.delete(f.id)
+        const sameVal = f.hasExisting && valueEq(curVal, f.existingValue)
+        const newMemo: Memo = {
+          value: copyValue(curVal),
+          changedAt: sameVal ? f.existingChangedAt : rev,
+          verifiedAt: rev,
+          deps: copyNodeIds(curReads),
+        }
+        overlay.set(f.id, copyMemo(newMemo))
+        defsExecuted = defsExecuted + 1
+        curMemo = newMemo
+        mode = 1
+      } else if (f.tag === "IncAddRight") {
+        if (curVal.tag === "Err") {
+          // propagate error
+        } else if (curVal.tag !== "Num") {
+          curVal = { tag: "Err", code: "VALUE" }
+        } else {
+          const nf: IncFrame = { tag: "IncAddFinish", leftVal: curVal.value }
+          frames.push(nf)
+          curExpr = f.right
+          mode = 2
+        }
+      } else if (f.tag === "IncAddFinish") {
+        if (curVal.tag === "Err") {
+          // propagate error
+        } else if (curVal.tag !== "Num") {
+          curVal = { tag: "Err", code: "VALUE" }
+        } else if (!isSafeInt(f.leftVal) || !isSafeInt(curVal.value)) {
+          curVal = { tag: "Err", code: "NUM" }
+        } else {
+          curVal = checkedAdd(f.leftVal, curVal.value)
+        }
+      } else if (f.tag === "IncGreaterRight") {
+        if (curVal.tag === "Err") {
+          // propagate error
+        } else if (curVal.tag !== "Num") {
+          curVal = { tag: "Err", code: "VALUE" }
+        } else {
+          const nf: IncFrame = { tag: "IncGreaterFinish", leftVal: curVal.value }
+          frames.push(nf)
+          curExpr = f.right
+          mode = 2
+        }
+      } else if (f.tag === "IncGreaterFinish") {
+        if (curVal.tag === "Err") {
+          // propagate error
+        } else if (curVal.tag !== "Num") {
+          curVal = { tag: "Err", code: "VALUE" }
+        } else {
+          curVal = { tag: "Bool", value: f.leftVal > curVal.value }
+        }
+      } else if (f.tag === "IncIfBranch") {
+        if (curVal.tag === "Err") {
+          // propagate error
+        } else if (curVal.tag !== "Bool") {
+          curVal = { tag: "Err", code: "VALUE" }
+        } else {
+          curExpr = curVal.value ? f.yes : f.no
+          mode = 2
+        }
+      } else if (f.tag === "IncIfErrorFallback") {
+        if (curVal.tag === "Err") {
+          curExpr = f.fallback
+          mode = 2
+        }
+      } else {
+        return { tag: "Abort", peakFrames }
+      }
+    }
+  }
+}
+
+/**
+ * Stack-safe iterative incremental read (`M2`), proved bit-for-bit equal to
+ * recursive `getNode` (outcome, committed memos, and execution/validation counts),
+ * with transient retry-local sharing on re-entry and `peakFrames` reporting.
+ */
+export function getNodeFast(state: EngineState, root: NodeId): GetResult {
+  //@ verify
+  //@ ensures \result.outcome === getNode(state, root).outcome
+  //@ ensures \result.state === getNode(state, root).state
+  //@ ensures \result.stats.defsExecuted === getNode(state, root).stats.defsExecuted
+  //@ ensures \result.stats.depsChecked === getNode(state, root).stats.depsChecked
+  //@ ensures \result.stats.cacheHits === getNode(state, root).stats.cacheHits
+  //@ ensures \result.stats.retried === getNode(state, root).stats.retried
+  const attempt = readNodeIncFast(state.program, state.revision, state.memos, root)
+  if (attempt.tag === "Ok") {
+    return {
+      outcome: { tag: "Value", value: attempt.memo.value },
+      state: {
+        program: state.program,
+        memos: attempt.memos,
+        revision: state.revision,
+      },
+      stats: attempt.stats,
+    }
+  }
+  const retry = evalFromScratchFast(state.program, root)
+  const peakFrames = retry.peakFrames >= attempt.peakFrames ? retry.peakFrames : attempt.peakFrames
+  return {
+    outcome: retry.outcome,
+    state,
+    stats: { defsExecuted: 0, depsChecked: 0, cacheHits: 0, retried: true, peakFrames },
   }
 }

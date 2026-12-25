@@ -23,7 +23,7 @@
     "build:lib": "tsc -p tsconfig.lib.json",
     "build": "npm run typecheck && npm run build:lib",
     "verify:core": "node scripts/verify.mjs dafny",
-    "test": "tsx --test test/continuo.test.ts",
+    "test": "tsx --test test/continuo.test.ts test/continuo_m2.test.ts",
     "verify:all": "npm run build && npm run verify:core && npm test"
   },
   "devDependencies": {
