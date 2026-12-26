@@ -148,6 +148,3 @@ npm run test:browser    # 14 real Chromium E2E tests with real localStorage
 
 For Dafny and TLC checks locally, set `LEMMASCRIPT_ROOT`, `LEMMASCRIPT_QUINT_ROOT`, and (recommended for deterministic solver performance) `DAFNY_SOLVER_PATH` pointing to Z3 4.16.0 (matching [`.github/workflows/verify.yml`](.github/workflows/verify.yml)).
 
-## License
-
-[MIT](LICENSE) © 2026 midspiral
