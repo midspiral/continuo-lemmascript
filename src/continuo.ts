@@ -36,6 +36,18 @@ export type Outcome =
   | { tag: "Value"; value: Value }
   | { tag: "Cycle" }
 
+export type BinOpKind =
+  | "Sub"
+  | "Mul"
+  | "Div"
+  | "Less"
+  | "LessEq"
+  | "GreaterEq"
+  | "Eq"
+  | "NotEq"
+  | "Min"
+  | "Max"
+
 export type Expr =
   | { tag: "Lit"; value: Value }
   | { tag: "Ref"; id: NodeId }
@@ -44,6 +56,7 @@ export type Expr =
   | { tag: "If"; test: Expr; yes: Expr; no: Expr }
   | { tag: "IfError"; tryExpr: Expr; fallback: Expr }
   | { tag: "BlankToZero"; inner: Expr }
+  | { tag: "BinOp"; op: BinOpKind; left: Expr; right: Expr }
 
 export interface Definition {
   readonly expr: Expr
@@ -129,6 +142,8 @@ type RetryFrame =
   | { tag: "IfBranch"; yes: Expr; no: Expr }
   | { tag: "IfErrorFallback"; fallback: Expr }
   | { tag: "RetryBlankToZero" }
+  | { tag: "BinOpRight"; op: BinOpKind; right: Expr }
+  | { tag: "BinOpFinish"; op: BinOpKind; leftValue: Value }
 
 type IncFrame =
   | { tag: "ValidateDep"; parentId: NodeId; existing: Memo; idx: number }
@@ -147,6 +162,8 @@ type IncFrame =
   | { tag: "IncIfBranch"; yes: Expr; no: Expr }
   | { tag: "IncIfErrorFallback"; fallback: Expr }
   | { tag: "IncBlankToZero" }
+  | { tag: "IncBinOpRight"; op: BinOpKind; right: Expr }
+  | { tag: "IncBinOpFinish"; op: BinOpKind; leftValue: Value }
 
 type IncRunResult =
   | { tag: "Ok"; memo: Memo; memos: ReadonlyMap<NodeId, Memo>; stats: ReadStats }
@@ -221,6 +238,105 @@ export function checkedAdd(a: number, b: number): Value {
 }
 
 //@ pure
+export function checkedSub(a: number, b: number): Value {
+  //@ verify
+  //@ requires isSafeInt(a) && isSafeInt(b)
+  if (b < 0 && a > MAX_SAFE_INT + b) {
+    return { tag: "Err", code: "NUM" }
+  }
+  if (b > 0 && a < MIN_SAFE_INT + b) {
+    return { tag: "Err", code: "NUM" }
+  }
+  return { tag: "Num", value: a - b }
+}
+
+//@ pure
+export function checkedMul(a: number, b: number): Value {
+  //@ verify
+  //@ requires isSafeInt(a) && isSafeInt(b)
+  if (a === 0 || b === 0) {
+    return { tag: "Num", value: 0 }
+  }
+  const prod = a * b
+  if (!isSafeInt(prod)) {
+    return { tag: "Err", code: "NUM" }
+  }
+  return { tag: "Num", value: prod }
+}
+
+//@ pure
+export function checkedDiv(a: number, b: number): Value {
+  //@ verify
+  //@ requires isSafeInt(a) && isSafeInt(b)
+  if (b === 0) {
+    return { tag: "Err", code: "DIV0" }
+  }
+  if (a === 0) {
+    return { tag: "Num", value: 0 }
+  }
+  const q = Math.trunc(a / b)
+  if (q === 0) {
+    return { tag: "Num", value: 0 }
+  }
+  if (!isSafeInt(q)) {
+    return { tag: "Err", code: "NUM" }
+  }
+  return { tag: "Num", value: q }
+}
+
+//@ pure
+export function binOpRequiresNum(op: BinOpKind): boolean {
+  //@ verify
+  return op !== "Eq" && op !== "NotEq"
+}
+
+//@ pure
+export function applyBinOp(op: BinOpKind, left: Value, right: Value): Value {
+  //@ verify
+  if (left.tag === "Err") return left
+  if (right.tag === "Err") return right
+  if (op === "Eq") {
+    return { tag: "Bool", value: valueEq(left, right) }
+  }
+  if (op === "NotEq") {
+    return { tag: "Bool", value: !valueEq(left, right) }
+  }
+  if (left.tag !== "Num") {
+    return { tag: "Err", code: "VALUE" }
+  }
+  if (right.tag !== "Num") {
+    return { tag: "Err", code: "VALUE" }
+  }
+  const na = left.value
+  const nb = right.value
+  if (op === "Less") {
+    return { tag: "Bool", value: na < nb }
+  }
+  if (op === "LessEq") {
+    return { tag: "Bool", value: na <= nb }
+  }
+  if (op === "GreaterEq") {
+    return { tag: "Bool", value: na >= nb }
+  }
+  if (op === "Min") {
+    return { tag: "Num", value: na <= nb ? na : nb }
+  }
+  if (op === "Max") {
+    return { tag: "Num", value: na >= nb ? na : nb }
+  }
+  if (!isSafeInt(na) || !isSafeInt(nb)) {
+    return { tag: "Err", code: "NUM" }
+  }
+  if (op === "Sub") {
+    return checkedSub(na, nb)
+  }
+  if (op === "Mul") {
+    return checkedMul(na, nb)
+  }
+  return checkedDiv(na, nb)
+}
+
+//@ pure
 export function exprNumsSafe(expr: Expr): boolean {
   //@ verify
   if (expr.tag === "Lit") {
@@ -238,7 +354,10 @@ export function exprNumsSafe(expr: Expr): boolean {
   if (expr.tag === "IfError") {
     return exprNumsSafe(expr.tryExpr) && exprNumsSafe(expr.fallback)
   }
-  return exprNumsSafe(expr.inner)
+  if (expr.tag === "BlankToZero") {
+    return exprNumsSafe(expr.inner)
+  }
+  return exprNumsSafe(expr.left) && exprNumsSafe(expr.right)
 }
 
 //@ pure
@@ -262,7 +381,10 @@ export function exprRefsDefined(expr: Expr, program: ReadonlyMap<NodeId, Definit
   if (expr.tag === "IfError") {
     return exprRefsDefined(expr.tryExpr, program) && exprRefsDefined(expr.fallback, program)
   }
-  return exprRefsDefined(expr.inner, program)
+  if (expr.tag === "BlankToZero") {
+    return exprRefsDefined(expr.inner, program)
+  }
+  return exprRefsDefined(expr.left, program) && exprRefsDefined(expr.right, program)
 }
 
 //@ pure
@@ -432,13 +554,31 @@ export function evalExprRef(
     }
     return first
   }
-  // BlankToZero: coerces Empty -> Num(0); propagates Cycle, Err, and non-numeric values unchanged
-  const inner = evalExprRef(remaining, expr.inner, program, active)
-  if (inner.outcome.tag === "Cycle") return inner
-  if (inner.outcome.value.tag === "Empty") {
-    return { outcome: { tag: "Value", value: { tag: "Num", value: 0 } }, reads: inner.reads }
+  if (expr.tag === "BlankToZero") {
+    // BlankToZero: coerces Empty -> Num(0); propagates Cycle, Err, and non-numeric values unchanged
+    const inner = evalExprRef(remaining, expr.inner, program, active)
+    if (inner.outcome.tag === "Cycle") return inner
+    if (inner.outcome.value.tag === "Empty") {
+      return { outcome: { tag: "Value", value: { tag: "Num", value: 0 } }, reads: inner.reads }
+    }
+    return inner
   }
-  return inner
+  // BinOp: evaluates left then right (short-circuiting on left Err or non-Num when required)
+  const bl = evalExprRef(remaining, expr.left, program, active)
+  if (bl.outcome.tag === "Cycle") return bl
+  if (bl.outcome.value.tag === "Err") return bl
+  if (binOpRequiresNum(expr.op) && bl.outcome.value.tag !== "Num") {
+    return { outcome: { tag: "Value", value: { tag: "Err", code: "VALUE" } }, reads: bl.reads }
+  }
+  const br = evalExprRef(remaining, expr.right, program, active)
+  const bReads = [...bl.reads, ...br.reads]
+  if (br.outcome.tag === "Cycle") {
+    return { outcome: { tag: "Cycle" }, reads: bReads }
+  }
+  return {
+    outcome: { tag: "Value", value: applyBinOp(expr.op, bl.outcome.value, br.outcome.value) },
+    reads: bReads,
+  }
 }
 
 //@ pure
@@ -924,19 +1064,43 @@ function evalExprInc(
     }
     return first
   }
-  // BlankToZero: coerces Empty -> Num(0); propagates Abort, Err, and other values unchanged
-  const inner = evalExprInc(rank, expr.inner, program, rev, staged, active)
-  if (inner.tag === "Abort") return { tag: "Abort" }
-  if (inner.value.tag === "Empty") {
+  if (expr.tag === "BlankToZero") {
+    // BlankToZero: coerces Empty -> Num(0); propagates Abort, Err, and other values unchanged
+    const inner = evalExprInc(rank, expr.inner, program, rev, staged, active)
+    if (inner.tag === "Abort") return { tag: "Abort" }
+    if (inner.value.tag === "Empty") {
+      return {
+        tag: "Ok",
+        value: { tag: "Num", value: 0 },
+        reads: inner.reads,
+        staged: inner.staged,
+        stats: inner.stats,
+      }
+    }
+    return inner
+  }
+  // BinOp: evaluates left then right (short-circuiting on left Err or non-Num when required)
+  const bl = evalExprInc(rank, expr.left, program, rev, staged, active)
+  if (bl.tag === "Abort") return { tag: "Abort" }
+  if (bl.value.tag === "Err") return bl
+  if (binOpRequiresNum(expr.op) && bl.value.tag !== "Num") {
     return {
       tag: "Ok",
-      value: { tag: "Num", value: 0 },
-      reads: inner.reads,
-      staged: inner.staged,
-      stats: inner.stats,
+      value: { tag: "Err", code: "VALUE" },
+      reads: bl.reads,
+      staged: bl.staged,
+      stats: bl.stats,
     }
   }
-  return inner
+  const br = evalExprInc(rank, expr.right, program, rev, bl.staged, active)
+  if (br.tag === "Abort") return { tag: "Abort" }
+  return {
+    tag: "Ok",
+    value: applyBinOp(expr.op, bl.value, br.value),
+    reads: [...bl.reads, ...br.reads],
+    staged: br.staged,
+    stats: addStats(bl.stats, br.stats),
+  }
 }
 
 //@ pure
@@ -1003,8 +1167,11 @@ export function exprNumsSafeFast(expr: Expr): boolean {
     } else if (cur.tag === "IfError") {
       stack.push(cur.fallback)
       stack.push(cur.tryExpr)
-    } else {
+    } else if (cur.tag === "BlankToZero") {
       stack.push(cur.inner)
+    } else {
+      stack.push(cur.right)
+      stack.push(cur.left)
     }
   }
   return true
@@ -1042,8 +1209,11 @@ export function exprRefsDefinedFast(
     } else if (cur.tag === "IfError") {
       stack.push(cur.fallback)
       stack.push(cur.tryExpr)
-    } else {
+    } else if (cur.tag === "BlankToZero") {
       stack.push(cur.inner)
+    } else {
+      stack.push(cur.right)
+      stack.push(cur.left)
     }
   }
   return true
@@ -1212,10 +1382,14 @@ export function evalFromScratchFast(
         const nf: RetryFrame = { tag: "IfErrorFallback", fallback: curExpr.fallback }
         frames.push(nf)
         curExpr = curExpr.tryExpr
-      } else {
+      } else if (curExpr.tag === "BlankToZero") {
         const nf: RetryFrame = { tag: "RetryBlankToZero" }
         frames.push(nf)
         curExpr = curExpr.inner
+      } else {
+        const nf: RetryFrame = { tag: "BinOpRight", op: curExpr.op, right: curExpr.right }
+        frames.push(nf)
+        curExpr = curExpr.left
       }
     } else {
       const f = frames.pop()
@@ -1280,11 +1454,25 @@ export function evalFromScratchFast(
           curExpr = f.fallback
           modeEval = true
         }
-      } else {
+      } else if (f.tag === "RetryBlankToZero") {
         // RetryBlankToZero: Empty -> Num(0)
         if (curVal.tag === "Empty") {
           curVal = { tag: "Num", value: 0 }
         }
+      } else if (f.tag === "BinOpRight") {
+        if (curVal.tag === "Err") {
+          // propagate error
+        } else if (binOpRequiresNum(f.op) && curVal.tag !== "Num") {
+          curVal = { tag: "Err", code: "VALUE" }
+        } else {
+          const nf: RetryFrame = { tag: "BinOpFinish", op: f.op, leftValue: copyValue(curVal) }
+          frames.push(nf)
+          curExpr = f.right
+          modeEval = true
+        }
+      } else {
+        // BinOpFinish
+        curVal = applyBinOp(f.op, f.leftValue, curVal)
       }
     }
   }
@@ -1495,10 +1683,14 @@ function readNodeIncFast(
         const nf: IncFrame = { tag: "IncIfErrorFallback", fallback: curExpr.fallback }
         frames.push(nf)
         curExpr = curExpr.tryExpr
-      } else {
+      } else if (curExpr.tag === "BlankToZero") {
         const nf: IncFrame = { tag: "IncBlankToZero" }
         frames.push(nf)
         curExpr = curExpr.inner
+      } else {
+        const nf: IncFrame = { tag: "IncBinOpRight", op: curExpr.op, right: curExpr.right }
+        frames.push(nf)
+        curExpr = curExpr.left
       }
     } else {
       // ReturnVal(curVal)
@@ -1577,6 +1769,19 @@ function readNodeIncFast(
         if (curVal.tag === "Empty") {
           curVal = { tag: "Num", value: 0 }
         }
+      } else if (f.tag === "IncBinOpRight") {
+        if (curVal.tag === "Err") {
+          // propagate error
+        } else if (binOpRequiresNum(f.op) && curVal.tag !== "Num") {
+          curVal = { tag: "Err", code: "VALUE" }
+        } else {
+          const nf: IncFrame = { tag: "IncBinOpFinish", op: f.op, leftValue: copyValue(curVal) }
+          frames.push(nf)
+          curExpr = f.right
+          mode = 2
+        }
+      } else if (f.tag === "IncBinOpFinish") {
+        curVal = applyBinOp(f.op, f.leftValue, curVal)
       } else {
         return { tag: "Abort", peakFrames }
       }

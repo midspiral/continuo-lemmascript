@@ -1,6 +1,6 @@
 {
   "name": "continuo-lemmascript",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "A formally verified, zero-dependency incremental computing library in TypeScript (LemmaScript + Dafny + Quint).",
   "license": "MIT",
   "type": "module",

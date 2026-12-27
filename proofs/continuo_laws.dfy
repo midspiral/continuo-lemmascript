@@ -179,6 +179,21 @@ ghost function EvalExprReplay(
         case ROk(v, pos1) =>
           if v.Empty? then ROk(Num(0), pos1) else ROk(v, pos1)
       }
+    case BinOp(op, left, right) =>
+      var l := EvalExprReplay(left, deps, readVals, pos);
+      match l {
+        case RFail => RFail
+        case ROk(lv, pos1) =>
+          if lv.Err? then ROk(lv, pos1)
+          else if binOpRequiresNum(op) && !lv.Num? then ROk(Err(ErrorCode.VALUE), pos1)
+          else
+            var r := EvalExprReplay(right, deps, readVals, pos1);
+            match r {
+              case RFail => RFail
+              case ROk(rv, pos2) =>
+                ROk(applyBinOp(op, lv, rv), pos2)
+            }
+      }
   }
 }
 
@@ -275,6 +290,19 @@ lemma {:isolate_assertions} EvalExprReplayShift(
       }
     case BlankToZero(inner) =>
       EvalExprReplayShift(inner, deps1, vals1, pos1, deps2, vals2, pos2);
+    case BinOp(op, left, right) =>
+      var l1 := EvalExprReplay(left, deps1, vals1, pos1);
+      var k1 := l1.endPos - pos1;
+      SeqSliceSub(deps1, deps2, pos1, pos2, total, 0, k1);
+      SeqSliceSub(vals1, vals2, pos1, pos2, total, 0, k1);
+      EvalExprReplayShift(left, deps1, vals1, pos1, deps2, vals2, pos2);
+      if !l1.val.Err? && (!binOpRequiresNum(op) || l1.val.Num?) {
+        var rr1 := EvalExprReplay(right, deps1, vals1, l1.endPos);
+        var k2 := rr1.endPos - l1.endPos;
+        SeqSliceSub(deps1, deps2, pos1, pos2, total, k1, k1 + k2);
+        SeqSliceSub(vals1, vals2, pos1, pos2, total, k1, k1 + k2);
+        EvalExprReplayShift(right, deps1, vals1, l1.endPos, deps2, vals2, pos2 + k1);
+      }
   }
 }
 
@@ -330,6 +358,31 @@ lemma ReplayCombineGreater(
   assert EvalExprReplay(Greater(left, right), allDeps, allVals, 0) == ROk(outVal, |allDeps|);
 }
 
+lemma ReplayCombineBinOp(
+  op: BinOpKind, left: Expr, right: Expr,
+  lDeps: seq<NodeId>, lVals: seq<Value>, lv: Value,
+  rDeps: seq<NodeId>, rVals: seq<Value>, rv: Value,
+  outVal: Value
+)
+  requires ReplayMatches(left, lDeps, lVals, lv)
+  requires !lv.Err? && (!binOpRequiresNum(op) || lv.Num?)
+  requires ReplayMatches(right, rDeps, rVals, rv)
+  requires outVal == applyBinOp(op, lv, rv)
+  ensures ReplayMatches(BinOp(op, left, right), lDeps + rDeps, lVals + rVals, outVal)
+{
+  var allDeps := lDeps + rDeps;
+  var allVals := lVals + rVals;
+  assert allDeps[0..|lDeps|] == lDeps && allVals[0..|lVals|] == lVals;
+  assert allDeps[|lDeps|..|allDeps|] == rDeps && allVals[|lVals|..|allVals|] == rVals;
+  EvalExprReplayShift(left, lDeps, lVals, 0, allDeps, allVals, 0);
+  var l := EvalExprReplay(left, allDeps, allVals, 0);
+  assert l == ROk(lv, |lDeps|);
+  EvalExprReplayShift(right, rDeps, rVals, 0, allDeps, allVals, |lDeps|);
+  var r := EvalExprReplay(right, allDeps, allVals, |lDeps|);
+  assert r == ROk(rv, |allDeps|);
+  assert EvalExprReplay(BinOp(op, left, right), allDeps, allVals, 0) == ROk(outVal, |allDeps|);
+}
+
 lemma ReplayCombineIf(
   test: Expr, yes: Expr, no: Expr,
   tDeps: seq<NodeId>, tVals: seq<Value>, tv: Value,
@@ -349,7 +402,7 @@ lemma ReplayCombineIf(
   EvalExprReplayShift(br, bDeps, bVals, 0, allDeps, allVals, |tDeps|);
 }
 
-lemma ReplayCombineIfError(
+lemma {:fuel EvalExprReplay, 1, 2} ReplayCombineIfError(
   tryExpr: Expr, fallback: Expr,
   fDeps: seq<NodeId>, fVals: seq<Value>, fv: Value,
   fbDeps: seq<NodeId>, fbVals: seq<Value>, fbv: Value
@@ -364,7 +417,12 @@ lemma ReplayCombineIfError(
   assert allDeps[0..|fDeps|] == fDeps && allVals[0..|fVals|] == fVals;
   assert allDeps[|fDeps|..|allDeps|] == fbDeps && allVals[|fVals|..|allVals|] == fbVals;
   EvalExprReplayShift(tryExpr, fDeps, fVals, 0, allDeps, allVals, 0);
+  var f := EvalExprReplay(tryExpr, allDeps, allVals, 0);
+  assert f == ROk(fv, |fDeps|);
   EvalExprReplayShift(fallback, fbDeps, fbVals, 0, allDeps, allVals, |fDeps|);
+  var fb := EvalExprReplay(fallback, allDeps, allVals, |fDeps|);
+  assert fb == ROk(fbv, |allDeps|);
+  assert EvalExprReplay(IfError(tryExpr, fallback), allDeps, allVals, 0) == ROk(fbv, |allDeps|);
 }
 
 // ── 3. Reference Semantics Properties & No-Masked-Cycle Theorem ──────────────
@@ -426,6 +484,12 @@ lemma {:isolate_assertions} EvalExprRefExtraRemaining(
       }
     case BlankToZero(inner) =>
       EvalExprRefExtraRemaining(rem1, rem2, inner, program, active);
+    case BinOp(op, left, right) =>
+      EvalExprRefExtraRemaining(rem1, rem2, left, program, active);
+      var l := evalExprRef(rem1, left, program, active);
+      if !l.outcome.Cycle? && !l.outcome.value.Err? && (!binOpRequiresNum(op) || l.outcome.value.Num?) {
+        EvalExprRefExtraRemaining(rem1, rem2, right, program, active);
+      }
   }
 }
 
@@ -525,6 +589,26 @@ lemma {:fuel evalExprRef, 1, 2} MonoBlankToZeroCase(
 {
 }
 
+lemma {:fuel evalExprRef, 1, 2} MonoBinOpCase(
+  rem1: int, rem2: int, op: BinOpKind, left: Expr, right: Expr,
+  program: map<NodeId, Definition>, active1: set<NodeId>, active2: set<NodeId>
+)
+  requires rem1 >= 0 && rem2 >= 0
+  requires evalExprRef(rem1, BinOp(op, left, right), program, active1).outcome.Value?
+  requires var l1 := evalExprRef(rem1, left, program, active1);
+    var l2 := evalExprRef(rem2, left, program, active2);
+    l1.outcome.Value? && (l2.outcome.Cycle? || l2 == l1)
+  requires var l1 := evalExprRef(rem1, left, program, active1);
+    !l1.outcome.value.Err? && (!binOpRequiresNum(op) || l1.outcome.value.Num?) ==>
+      var rr1 := evalExprRef(rem1, right, program, active1);
+      var rr2 := evalExprRef(rem2, right, program, active2);
+      rr1.outcome.Value? && (rr2.outcome.Cycle? || rr2 == rr1)
+  ensures var r1 := evalExprRef(rem1, BinOp(op, left, right), program, active1);
+    var r2 := evalExprRef(rem2, BinOp(op, left, right), program, active2);
+    r2.outcome.Cycle? || (r2.outcome == r1.outcome && r2.reads_ == r1.reads_)
+{
+}
+
 lemma {:fuel evalExprRef, 1, 2} EvalExprRefAddValueSub(
   rem: int, left: Expr, right: Expr, program: map<NodeId, Definition>, active: set<NodeId>
 )
@@ -579,6 +663,18 @@ lemma {:fuel evalExprRef, 1, 2} EvalExprRefBlankToZeroValueSub(
   requires rem >= 0
   requires evalExprRef(rem, BlankToZero(inner), program, active).outcome.Value?
   ensures evalExprRef(rem, inner, program, active).outcome.Value?
+{
+}
+
+lemma {:fuel evalExprRef, 1, 2} EvalExprRefBinOpValueSub(
+  rem: int, op: BinOpKind, left: Expr, right: Expr, program: map<NodeId, Definition>, active: set<NodeId>
+)
+  requires rem >= 0
+  requires evalExprRef(rem, BinOp(op, left, right), program, active).outcome.Value?
+  ensures var l := evalExprRef(rem, left, program, active);
+    l.outcome.Value? &&
+    (!l.outcome.value.Err? && (!binOpRequiresNum(op) || l.outcome.value.Num?) ==>
+      evalExprRef(rem, right, program, active).outcome.Value?)
 {
 }
 
@@ -1409,6 +1505,36 @@ lemma {:isolate_assertions} EvalExprIncSound(
           r.staged[r.reads_[j]].verifiedAt == rev && r.staged[r.reads_[j]].value == iVals[j]);
       var outV := if r.value.Empty? then Num(0) else r.value;
       assert ReplayMatches(expr, r.reads_, iVals, outV);
+    case BinOp(op, left, right) =>
+      EvalExprIncSound(rank, left, program, rev, staged, active);
+      var l := evalExprInc(rank, left, program, rev, staged, active);
+      if l.Abort? { return; }
+      var lVals :| |lVals| == |l.reads_| &&
+        ReplayMatches(left, l.reads_, lVals, l.value) &&
+        (forall j :: 0 <= j < |l.reads_| ==>
+          l.staged[l.reads_[j]].verifiedAt == rev && l.staged[l.reads_[j]].value == lVals[j]);
+      if l.value.Err? {
+        assert ReplayMatches(expr, l.reads_, lVals, l.value);
+        return;
+      }
+      if binOpRequiresNum(op) && !l.value.Num? {
+        assert ReplayMatches(expr, l.reads_, lVals, Err(ErrorCode.VALUE));
+        return;
+      }
+      EvalExprIncSound(rank, right, program, rev, l.staged, active);
+      var r := evalExprInc(rank, right, program, rev, l.staged, active);
+      if r.Abort? { return; }
+      StagedExtendsTrans(rev, staged, l.staged, r.staged);
+      var rVals :| |rVals| == |r.reads_| &&
+        ReplayMatches(right, r.reads_, rVals, r.value) &&
+        (forall j :: 0 <= j < |r.reads_| ==>
+          r.staged[r.reads_[j]].verifiedAt == rev && r.staged[r.reads_[j]].value == rVals[j]);
+      var allDeps := l.reads_ + r.reads_;
+      var allVals := lVals + rVals;
+      var res := evalExprInc(rank, expr, program, rev, staged, active);
+      ReplayCombineBinOp(op, left, right, l.reads_, lVals, l.value, r.reads_, rVals, r.value, res.value);
+      CombineStagedReadVals(rev, l.staged, r.staged, l.reads_, lVals, r.reads_, rVals);
+      assert |allVals| == |res.reads_| && ReplayMatches(expr, res.reads_, allVals, res.value);
   }
 }
 
@@ -1543,6 +1669,12 @@ lemma EvalExprIncPreservesActive(
       }
     case BlankToZero(inner) =>
       EvalExprIncPreservesActive(rank, inner, program, rev, staged, active, target);
+    case BinOp(op, left, right) =>
+      EvalExprIncPreservesActive(rank, left, program, rev, staged, active, target);
+      var l := evalExprInc(rank, left, program, rev, staged, active);
+      if l.Ok? && !l.value.Err? && (!binOpRequiresNum(op) || l.value.Num?) {
+        EvalExprIncPreservesActive(rank, right, program, rev, l.staged, active, target);
+      }
   }
 }
 
@@ -1576,6 +1708,9 @@ lemma ExprRefsDefinedMonotone(
       ExprRefsDefinedMonotone(fb, p1, p2);
     case BlankToZero(inner) =>
       ExprRefsDefinedMonotone(inner, p1, p2);
+    case BinOp(_, l, r) =>
+      ExprRefsDefinedMonotone(l, p1, p2);
+      ExprRefsDefinedMonotone(r, p1, p2);
   }
 }
 
@@ -1877,6 +2012,7 @@ ghost function ExprSize(e: Expr): nat
     case If(t, y, n) => 1 + ExprSize(t) + ExprSize(y) + ExprSize(n)
     case IfError(e1, fb) => 1 + ExprSize(e1) + ExprSize(fb)
     case BlankToZero(inner) => 1 + ExprSize(inner)
+    case BinOp(_, l, r) => 1 + ExprSize(l) + ExprSize(r)
   }
 }
 
@@ -2036,6 +2172,14 @@ lemma {:fuel evalExprRef, 0, 0} ActiveSubsetMonotonicityAny(
       EvalExprRefBlankToZeroValueSub(rem1, inner, program, active1);
       ActiveSubsetMonotonicityAny(inner, program, active1, active2);
       MonoBlankToZeroCase(rem1, rem2, inner, program, active1, active2);
+    case BinOp(op, left, right) =>
+      EvalExprRefBinOpValueSub(rem1, op, left, right, program, active1);
+      var l1 := evalExprRef(rem1, left, program, active1);
+      ActiveSubsetMonotonicityAny(left, program, active1, active2);
+      if !l1.outcome.value.Err? && (!binOpRequiresNum(op) || l1.outcome.value.Num?) {
+        ActiveSubsetMonotonicityAny(right, program, active1, active2);
+      }
+      MonoBinOpCase(rem1, rem2, op, left, right, program, active1, active2);
   }
 }
 
@@ -2231,6 +2375,40 @@ lemma {:fuel evalExprRef, 1, 2} ReplayUnderActiveBlankToZero(
 {
 }
 
+lemma {:fuel evalExprRef, 1, 2} ReplayUnderActiveBinOp(
+  rem: int, op: BinOpKind, left: Expr, right: Expr, deps: seq<NodeId>, readVals: seq<Value>, pos: int,
+  program: map<NodeId, Definition>, active: set<NodeId>
+)
+  requires rem >= 0 && |deps| == |readVals| && 0 <= pos <= |deps|
+  requires EvalExprReplay(BinOp(op, left, right), deps, readVals, pos).ROk?
+  requires var l := EvalExprReplay(left, deps, readVals, pos);
+    var lres := evalExprRef(rem, left, program, active);
+    l.ROk? &&
+    (lres.outcome.Cycle? || (lres.outcome == Outcome.Value(l.val) && lres.reads_ == deps[pos..l.endPos])) &&
+    ((exists j :: pos <= j < l.endPos && deps[j] in active) ==> lres.outcome.Cycle?)
+  requires var l := EvalExprReplay(left, deps, readVals, pos);
+    !l.val.Err? && (!binOpRequiresNum(op) || l.val.Num?) ==>
+      var rr := EvalExprReplay(right, deps, readVals, l.endPos);
+      var rres := evalExprRef(rem, right, program, active);
+      rr.ROk? &&
+      (rres.outcome.Cycle? || (rres.outcome == Outcome.Value(rr.val) && rres.reads_ == deps[l.endPos..rr.endPos])) &&
+      ((exists j :: l.endPos <= j < rr.endPos && deps[j] in active) ==> rres.outcome.Cycle?)
+  ensures var r := EvalExprReplay(BinOp(op, left, right), deps, readVals, pos);
+    var res := evalExprRef(rem, BinOp(op, left, right), program, active);
+    (res.outcome.Cycle? || (res.outcome == Outcome.Value(r.val) && res.reads_ == deps[pos..r.endPos])) &&
+    ((exists j :: pos <= j < r.endPos && deps[j] in active) ==> res.outcome.Cycle?)
+{
+  var l := EvalExprReplay(left, deps, readVals, pos);
+  var lres := evalExprRef(rem, left, program, active);
+  if !lres.outcome.Cycle? && !l.val.Err? && (!binOpRequiresNum(op) || l.val.Num?) {
+    var rr := EvalExprReplay(right, deps, readVals, l.endPos);
+    var rres := evalExprRef(rem, right, program, active);
+    if rres.outcome.Value? {
+      assert deps[pos..l.endPos] + deps[l.endPos..rr.endPos] == deps[pos..rr.endPos];
+    }
+  }
+}
+
 lemma {:fuel evalExprRef, 0, 0} ReplayStepUnderActiveAny(
   expr: Expr,
   deps: seq<NodeId>,
@@ -2290,6 +2468,13 @@ lemma {:fuel evalExprRef, 0, 0} ReplayStepUnderActiveAny(
     case BlankToZero(inner) =>
       ReplayStepUnderActiveAny(inner, deps, readVals, pos, program, active);
       ReplayUnderActiveBlankToZero(rem, inner, deps, readVals, pos, program, active);
+    case BinOp(op, left, right) =>
+      var l := EvalExprReplay(left, deps, readVals, pos);
+      ReplayStepUnderActiveAny(left, deps, readVals, pos, program, active);
+      if !l.val.Err? && (!binOpRequiresNum(op) || l.val.Num?) {
+        ReplayStepUnderActiveAny(right, deps, readVals, l.endPos, program, active);
+      }
+      ReplayUnderActiveBinOp(rem, op, left, right, deps, readVals, pos, program, active);
   }
 }
 
@@ -2370,6 +2555,13 @@ lemma {:isolate_assertions} EvalExprRefCannotEnterCycleNodeAny(
       var i1 := evalExprRef(rem1, inner, program, active);
       assert i1.outcome.Value?;
       EvalExprRefCannotEnterCycleNodeAny(inner, program, active, u, d);
+    case BinOp(op, left, right) =>
+      var l1 := evalExprRef(rem1, left, program, active);
+      assert l1.outcome.Value?;
+      EvalExprRefCannotEnterCycleNodeAny(left, program, active, u, d);
+      if !l1.outcome.value.Err? && (!binOpRequiresNum(op) || l1.outcome.value.Num?) {
+        EvalExprRefCannotEnterCycleNodeAny(right, program, active, u, d);
+      }
   }
 }
 
@@ -2512,6 +2704,31 @@ lemma {:fuel evalExprRef, 1, 2} ReplayExactBlankToZero(
 {
 }
 
+lemma {:fuel evalExprRef, 1, 2} ReplayExactBinOp(
+  rem: int, op: BinOpKind, left: Expr, right: Expr, deps: seq<NodeId>, readVals: seq<Value>, pos: int,
+  program: map<NodeId, Definition>, active: set<NodeId>
+)
+  requires rem >= 0 && |deps| == |readVals| && 0 <= pos <= |deps|
+  requires EvalExprReplay(BinOp(op, left, right), deps, readVals, pos).ROk?
+  requires var l := EvalExprReplay(left, deps, readVals, pos);
+    var lres := evalExprRef(rem, left, program, active);
+    l.ROk? && lres.outcome == Outcome.Value(l.val) && lres.reads_ == deps[pos..l.endPos]
+  requires var l := EvalExprReplay(left, deps, readVals, pos);
+    !l.val.Err? && (!binOpRequiresNum(op) || l.val.Num?) ==>
+      var rr := EvalExprReplay(right, deps, readVals, l.endPos);
+      var rres := evalExprRef(rem, right, program, active);
+      rr.ROk? && rres.outcome == Outcome.Value(rr.val) && rres.reads_ == deps[l.endPos..rr.endPos]
+  ensures var r := EvalExprReplay(BinOp(op, left, right), deps, readVals, pos);
+    var res := evalExprRef(rem, BinOp(op, left, right), program, active);
+    res.outcome == Outcome.Value(r.val) && res.reads_ == deps[pos..r.endPos]
+{
+  var l := EvalExprReplay(left, deps, readVals, pos);
+  if !l.val.Err? && (!binOpRequiresNum(op) || l.val.Num?) {
+    var rr := EvalExprReplay(right, deps, readVals, l.endPos);
+    assert deps[pos..l.endPos] + deps[l.endPos..rr.endPos] == deps[pos..rr.endPos];
+  }
+}
+
 lemma {:fuel evalExprRef, 0, 0} ReplayExecutesExactChildrenAny(
   expr: Expr,
   deps: seq<NodeId>,
@@ -2576,6 +2793,13 @@ lemma {:fuel evalExprRef, 0, 0} ReplayExecutesExactChildrenAny(
     case BlankToZero(inner) =>
       ReplayExecutesExactChildrenAny(inner, deps, readVals, pos, program, active);
       ReplayExactBlankToZero(rem, inner, deps, readVals, pos, program, active);
+    case BinOp(op, left, right) =>
+      var l := EvalExprReplay(left, deps, readVals, pos);
+      ReplayExecutesExactChildrenAny(left, deps, readVals, pos, program, active);
+      if !l.val.Err? && (!binOpRequiresNum(op) || l.val.Num?) {
+        ReplayExecutesExactChildrenAny(right, deps, readVals, l.endPos, program, active);
+      }
+      ReplayExactBinOp(rem, op, left, right, deps, readVals, pos, program, active);
   }
 }
 
@@ -2738,6 +2962,16 @@ ghost function EvalExprRetryShared(
       if r.0.Cycle? then r
       else if r.0.value.Empty? then (Outcome.Value(Num(0)), r.1)
       else r
+    case BinOp(op, left, right) =>
+      var l := EvalExprRetryShared(rem, left, program, active, shared);
+      if l.0.Cycle? then l
+      else if l.0.value.Err? then l
+      else if binOpRequiresNum(op) && !l.0.value.Num? then (Outcome.Value(Err(ErrorCode.VALUE)), l.1)
+      else
+        var r := EvalExprRetryShared(rem, right, program, active, l.1);
+        if r.0.Cycle? then r
+        else
+          (Outcome.Value(applyBinOp(op, l.0.value, r.0.value)), r.1)
   }
 }
 
@@ -2924,6 +3158,33 @@ lemma {:isolate_assertions} EvalExprRetrySharedSound(
         (forall j :: 0 <= j < |iDeps| ==> evalFromScratch(program, iDeps[j]) == Outcome.Value(iVals[j]));
       var outV := if r.0.value.Empty? then Num(0) else r.0.value;
       assert ReplayMatches(expr, iDeps, iVals, outV);
+    case BinOp(op, left, right) =>
+      EvalExprRetrySharedSound(left, program, active, shared);
+      var l := EvalExprRetryShared(rem, left, program, active, shared);
+      if evalExprRef(rem, expr, program, active).outcome.Value? {
+        EvalExprRefBinOpValueSub(rem, op, left, right, program, active);
+      }
+      if l.0.Cycle? { return; }
+      var lDeps, lVals :| ReplayMatches(left, lDeps, lVals, l.0.value) &&
+        (forall j :: 0 <= j < |lDeps| ==> evalFromScratch(program, lDeps[j]) == Outcome.Value(lVals[j]));
+      if l.0.value.Err? {
+        assert ReplayMatches(expr, lDeps, lVals, l.0.value);
+        return;
+      }
+      if binOpRequiresNum(op) && !l.0.value.Num? {
+        assert ReplayMatches(expr, lDeps, lVals, Err(ErrorCode.VALUE));
+        return;
+      }
+      EvalExprRetrySharedSound(right, program, active, l.1);
+      var r := EvalExprRetryShared(rem, right, program, active, l.1);
+      if r.0.Cycle? { return; }
+      var rDeps, rVals :| ReplayMatches(right, rDeps, rVals, r.0.value) &&
+        (forall j :: 0 <= j < |rDeps| ==> evalFromScratch(program, rDeps[j]) == Outcome.Value(rVals[j]));
+      ReplayCombineBinOp(op, left, right, lDeps, lVals, l.0.value, rDeps, rVals, r.0.value, res.0.value);
+      var allDeps := lDeps + rDeps;
+      var allVals := lVals + rVals;
+      assert ReplayMatches(expr, allDeps, allVals, res.0.value);
+      assert forall j :: 0 <= j < |allDeps| ==> evalFromScratch(program, allDeps[j]) == Outcome.Value(allVals[j]);
   }
 }
 
@@ -3096,6 +3357,15 @@ ghost function RetryExprSteps(
       var r := EvalExprRetryShared(rem, inner, program, active, shared);
       var rs := RetryExprSteps(rem, inner, program, active, shared);
       1 + rs + (if r.0.Value? then 1 else 0)
+    case BinOp(op, left, right) =>
+      var l := EvalExprRetryShared(rem, left, program, active, shared);
+      var ls := RetryExprSteps(rem, left, program, active, shared);
+      if l.0.Cycle? then 1 + ls
+      else if l.0.value.Err? || (binOpRequiresNum(op) && !l.0.value.Num?) then 1 + ls + 1
+      else
+        var r := EvalExprRetryShared(rem, right, program, active, l.1);
+        var rs := RetryExprSteps(rem, right, program, active, l.1);
+        1 + ls + 1 + rs + (if r.0.Value? then 1 else 0)
   }
 }
 
@@ -3190,6 +3460,19 @@ ghost function ApplyRetryFrames(
       case RetryBlankToZero =>
         var outV := if val.Empty? then Num(0) else val;
         ApplyRetryFrames(rest, outV, program, active, shared)
+      case BinOpRight(op, right) =>
+        if val.Err? then
+          ApplyRetryFrames(rest, val, program, active, shared)
+        else if binOpRequiresNum(op) && !val.Num? then
+          ApplyRetryFrames(rest, Err(ErrorCode.VALUE), program, active, shared)
+        else
+          var r := EvalExprRetryShared(rem, right, program, active, shared);
+          if r.0.Cycle? then
+            Outcome.Cycle
+          else
+            ApplyRetryFrames(rest, applyBinOp(op, val, r.0.value), program, active, r.1)
+      case BinOpFinish(op, leftValue) =>
+        ApplyRetryFrames(rest, applyBinOp(op, leftValue, val), program, active, shared)
     }
 }
 
@@ -3289,6 +3572,20 @@ ghost function RetryFramesSteps(
       case RetryBlankToZero =>
         var outV := if val.Empty? then Num(0) else val;
         1 + RetryFramesSteps(rest, outV, program, active, shared)
+      case BinOpRight(op, right) =>
+        if val.Err? then
+          1 + RetryFramesSteps(rest, val, program, active, shared)
+        else if binOpRequiresNum(op) && !val.Num? then
+          1 + RetryFramesSteps(rest, Err(ErrorCode.VALUE), program, active, shared)
+        else
+          var r := EvalExprRetryShared(rem, right, program, active, shared);
+          var rs := RetryExprSteps(rem, right, program, active, shared);
+          if r.0.Cycle? then
+            1 + rs
+          else
+            1 + rs + 1 + RetryFramesSteps(rest, applyBinOp(op, val, r.0.value), program, active, r.1)
+      case BinOpFinish(op, leftValue) =>
+        1 + RetryFramesSteps(rest, applyBinOp(op, leftValue, val), program, active, shared)
     }
 }
 
@@ -3493,6 +3790,12 @@ lemma EvalExprIncStatsNormal(
       }
     case BlankToZero(inner) =>
       EvalExprIncStatsNormal(rank, inner, program, rev, staged, active);
+    case BinOp(op, left, right) =>
+      EvalExprIncStatsNormal(rank, left, program, rev, staged, active);
+      var l := evalExprInc(rank, left, program, rev, staged, active);
+      if l.Ok? && !l.value.Err? && (!binOpRequiresNum(op) || l.value.Num?) {
+        EvalExprIncStatsNormal(rank, right, program, rev, l.staged, active);
+      }
   }
 }
 
@@ -3562,6 +3865,8 @@ ghost predicate IncFramesWellTyped(
         case IncIfBranch(_, _) => IncFramesWellTyped(rest, false, program)
         case IncIfErrorFallback(_) => IncFramesWellTyped(rest, false, program)
         case IncBlankToZero => IncFramesWellTyped(rest, false, program)
+        case IncBinOpRight(_, _) => IncFramesWellTyped(rest, false, program)
+        case IncBinOpFinish(_, _) => IncFramesWellTyped(rest, false, program)
         case _ => false
       }
 }
@@ -3843,6 +4148,18 @@ ghost function EvalExprIncSteps(
       var r := evalExprInc(rank, inner, program, rev, staged, active);
       var rs := EvalExprIncSteps(rank, inner, program, rev, staged, active);
       1 + rs + (if r.Ok? then 1 else 0)
+    case BinOp(op, left, right) =>
+      var l := evalExprInc(rank, left, program, rev, staged, active);
+      var ls := EvalExprIncSteps(rank, left, program, rev, staged, active);
+      match l {
+        case Abort => 1 + ls
+        case Ok(lv, _, lStaged, _) =>
+          if lv.Err? || (binOpRequiresNum(op) && !lv.Num?) then 1 + ls + 1
+          else
+            var r := evalExprInc(rank, right, program, rev, lStaged, active);
+            var rs := EvalExprIncSteps(rank, right, program, rev, lStaged, active);
+            1 + ls + 1 + rs + (if r.Ok? then 1 else 0)
+      }
   }
 }
 
@@ -4016,6 +4333,20 @@ ghost function ApplyIncFramesVal(
     case IncBlankToZero =>
       var outV := if val.Empty? then Num(0) else val;
       ApplyIncFramesVal(rest, outV, accReads, staged, accStats, program, rev, active)
+    case IncBinOpRight(op, right) =>
+      if val.Err? then
+        ApplyIncFramesVal(rest, val, accReads, staged, accStats, program, rev, active)
+      else if binOpRequiresNum(op) && !val.Num? then
+        ApplyIncFramesVal(rest, Err(ErrorCode.VALUE), accReads, staged, accStats, program, rev, active)
+      else
+        var r := evalExprInc(exprRank, right, program, rev, staged, active);
+        match r {
+          case Abort => NodeIncResult.Abort
+          case Ok(rv, rReads, rStaged, rStats) =>
+            ApplyIncFramesVal(rest, applyBinOp(op, val, rv), accReads + rReads, rStaged, addStats(accStats, NormStats(rStats)), program, rev, active)
+        }
+    case IncBinOpFinish(op, leftValue) =>
+      ApplyIncFramesVal(rest, applyBinOp(op, leftValue, val), accReads, staged, accStats, program, rev, active)
   }
 }
 
@@ -4190,6 +4521,21 @@ ghost function ApplyIncFramesValSteps(
     case IncBlankToZero =>
       var outV := if val.Empty? then Num(0) else val;
       1 + ApplyIncFramesValSteps(rest, outV, accReads, staged, program, rev, active)
+    case IncBinOpRight(op, right) =>
+      if val.Err? then
+        1 + ApplyIncFramesValSteps(rest, val, accReads, staged, program, rev, active)
+      else if binOpRequiresNum(op) && !val.Num? then
+        1 + ApplyIncFramesValSteps(rest, Err(ErrorCode.VALUE), accReads, staged, program, rev, active)
+      else
+        var r := evalExprInc(exprRank, right, program, rev, staged, active);
+        var rs := EvalExprIncSteps(exprRank, right, program, rev, staged, active);
+        match r {
+          case Abort => 1 + rs
+          case Ok(rv, rReads, rStaged, _) =>
+            1 + rs + 1 + ApplyIncFramesValSteps(rest, applyBinOp(op, val, rv), accReads + rReads, rStaged, program, rev, active)
+        }
+    case IncBinOpFinish(op, leftValue) =>
+      1 + ApplyIncFramesValSteps(rest, applyBinOp(op, leftValue, val), accReads, staged, program, rev, active)
   }
 }
 
@@ -4375,7 +4721,7 @@ lemma StepIncMode0ZeroDeps(
   assert validateDepsInc(rank - 1, 0, existing.deps, 0, existing.verifiedAt, program, rev, staged, active + {curNodeId}) == Clean(staged, zeroStats());
 }
 
-lemma {:isolate_assertions} StepIncMode0StartValidate(
+lemma {:isolate_assertions} {:fuel evalExprInc, 0, 0} {:fuel EvalExprIncSteps, 0, 0} {:fuel ApplyIncFramesVal, 0, 0} {:fuel ApplyIncFramesValSteps, 0, 0} StepIncMode0StartValidate(
   curNodeId: NodeId,
   existing: Memo,
   curMemo: Memo,
@@ -4656,6 +5002,13 @@ lemma StepIncMode2Expr(
         EvalIncState(2, curNodeId, curMemo, curExpr, curVal, curReads, frames, active, staged, accStats, program, rev) &&
       IncStateSteps(2, curNodeId, curMemo, inner, curVal, curReads, frames + [nf], active, staged, program, rev) <
         IncStateSteps(2, curNodeId, curMemo, curExpr, curVal, curReads, frames, active, staged, program, rev)
+    case BinOp(op, left, right) =>
+      var nf := IncBinOpRight(op, right);
+      IncFramesValid(frames + [nf], active, false, program) &&
+      EvalIncState(2, curNodeId, curMemo, left, curVal, curReads, frames + [nf], active, staged, accStats, program, rev) ==
+        EvalIncState(2, curNodeId, curMemo, curExpr, curVal, curReads, frames, active, staged, accStats, program, rev) &&
+      IncStateSteps(2, curNodeId, curMemo, left, curVal, curReads, frames + [nf], active, staged, program, rev) <
+        IncStateSteps(2, curNodeId, curMemo, curExpr, curVal, curReads, frames, active, staged, program, rev)
   }
 {
   reveal IncFramesValid();
@@ -4718,6 +5071,17 @@ lemma StepIncMode2Expr(
       var nf := IncFrame.IncBlankToZero;
       assert (frames + [nf])[..|frames|] == frames;
       IncFramesPushNonOwner(frames, nf, active, false, false, program);
+    case BinOp(op, left, right) =>
+      var nf := IncBinOpRight(op, right);
+      assert (frames + [nf])[..|frames|] == frames;
+      IncFramesPushNonOwner(frames, nf, active, false, false, program);
+      var l := evalExprInc(exprRank, left, program, rev, staged, active);
+      if l.Ok? && !l.value.Err? && (!binOpRequiresNum(op) || l.value.Num?) {
+        var r := evalExprInc(exprRank, right, program, rev, l.staged, active);
+        if r.Ok? {
+          assert (curReads + l.reads_) + r.reads_ == curReads + (l.reads_ + r.reads_);
+        }
+      }
   }
 }
 
@@ -5151,6 +5515,109 @@ lemma StepIncMode3BlankToZero(
   requires accStats.peakFrames == 0 && !accStats.retried
   ensures var rest := frames[..|frames| - 1];
     var outV := if curVal.Empty? then Num(0) else curVal;
+    IncFramesValid(rest, active, false, program) &&
+    EvalIncState(3, curNodeId, curMemo, curExpr, outV, curReads, rest, active, staged, accStats, program, rev) ==
+      EvalIncState(3, curNodeId, curMemo, curExpr, curVal, curReads, frames, active, staged, accStats, program, rev) &&
+    IncStateSteps(3, curNodeId, curMemo, curExpr, outV, curReads, rest, active, staged, program, rev) <
+      IncStateSteps(3, curNodeId, curMemo, curExpr, curVal, curReads, frames, active, staged, program, rev)
+{
+  reveal IncFramesValid();
+  reveal EvalIncState();
+  reveal IncStateSteps();
+  IncFramesPopNonOwner(frames, active, false, false, program);
+}
+
+lemma StepIncMode3BinOpRightEval(
+  op: BinOpKind,
+  right: Expr,
+  curNodeId: NodeId,
+  curMemo: Memo,
+  curExpr: Expr,
+  curVal: Value,
+  curReads: seq<NodeId>,
+  frames: seq<IncFrame>,
+  active: set<NodeId>,
+  staged: map<NodeId, Memo>,
+  accStats: ReadStats,
+  program: map<NodeId, Definition>,
+  rev: Revision
+)
+  requires |frames| > 0 && frames[|frames| - 1] == IncBinOpRight(op, right)
+  requires IncFramesValid(frames, active, false, program)
+  requires accStats.peakFrames == 0 && !accStats.retried
+  requires !curVal.Err? && (!binOpRequiresNum(op) || curVal.Num?)
+  ensures var rest := frames[..|frames| - 1];
+    var nf := IncBinOpFinish(op, curVal);
+    var nextFrames := rest + [nf];
+    IncFramesValid(nextFrames, active, false, program) &&
+    EvalIncState(2, curNodeId, curMemo, right, curVal, curReads, nextFrames, active, staged, accStats, program, rev) ==
+      EvalIncState(3, curNodeId, curMemo, curExpr, curVal, curReads, frames, active, staged, accStats, program, rev) &&
+    IncStateSteps(2, curNodeId, curMemo, right, curVal, curReads, nextFrames, active, staged, program, rev) <
+      IncStateSteps(3, curNodeId, curMemo, curExpr, curVal, curReads, frames, active, staged, program, rev)
+{
+  reveal IncFramesValid();
+  reveal EvalIncState();
+  reveal IncStateSteps();
+  var rest := frames[..|frames| - 1];
+  var nf := IncBinOpFinish(op, curVal);
+  assert (rest + [nf])[..|rest|] == rest;
+  IncFramesPopNonOwner(frames, active, false, false, program);
+  IncFramesPushNonOwner(rest, nf, active, false, false, program);
+}
+
+lemma StepIncMode3BinOpRightShort(
+  op: BinOpKind,
+  right: Expr,
+  curNodeId: NodeId,
+  curMemo: Memo,
+  curExpr: Expr,
+  curVal: Value,
+  curReads: seq<NodeId>,
+  frames: seq<IncFrame>,
+  active: set<NodeId>,
+  staged: map<NodeId, Memo>,
+  accStats: ReadStats,
+  program: map<NodeId, Definition>,
+  rev: Revision
+)
+  requires |frames| > 0 && frames[|frames| - 1] == IncBinOpRight(op, right)
+  requires IncFramesValid(frames, active, false, program)
+  requires accStats.peakFrames == 0 && !accStats.retried
+  requires curVal.Err? || (binOpRequiresNum(op) && !curVal.Num?)
+  ensures var rest := frames[..|frames| - 1];
+    var nextVal := if curVal.Err? then curVal else Err(ErrorCode.VALUE);
+    IncFramesValid(rest, active, false, program) &&
+    EvalIncState(3, curNodeId, curMemo, curExpr, nextVal, curReads, rest, active, staged, accStats, program, rev) ==
+      EvalIncState(3, curNodeId, curMemo, curExpr, curVal, curReads, frames, active, staged, accStats, program, rev) &&
+    IncStateSteps(3, curNodeId, curMemo, curExpr, nextVal, curReads, rest, active, staged, program, rev) <
+      IncStateSteps(3, curNodeId, curMemo, curExpr, curVal, curReads, frames, active, staged, program, rev)
+{
+  reveal IncFramesValid();
+  reveal EvalIncState();
+  reveal IncStateSteps();
+  IncFramesPopNonOwner(frames, active, false, false, program);
+}
+
+lemma StepIncMode3BinOpFinish(
+  op: BinOpKind,
+  leftValue: Value,
+  curNodeId: NodeId,
+  curMemo: Memo,
+  curExpr: Expr,
+  curVal: Value,
+  curReads: seq<NodeId>,
+  frames: seq<IncFrame>,
+  active: set<NodeId>,
+  staged: map<NodeId, Memo>,
+  accStats: ReadStats,
+  program: map<NodeId, Definition>,
+  rev: Revision
+)
+  requires |frames| > 0 && frames[|frames| - 1] == IncBinOpFinish(op, leftValue)
+  requires IncFramesValid(frames, active, false, program)
+  requires accStats.peakFrames == 0 && !accStats.retried
+  ensures var rest := frames[..|frames| - 1];
+    var outV := applyBinOp(op, leftValue, curVal);
     IncFramesValid(rest, active, false, program) &&
     EvalIncState(3, curNodeId, curMemo, curExpr, outV, curReads, rest, active, staged, accStats, program, rev) ==
       EvalIncState(3, curNodeId, curMemo, curExpr, curVal, curReads, frames, active, staged, accStats, program, rev) &&

@@ -6,9 +6,12 @@ import {
   add,
   applyBatch,
   applyBatchFast,
+  binOp,
   blankToZero,
   clearCache,
   createEngine,
+  div,
+  eq,
   evalFromScratch,
   evalFromScratchFast,
   exprNumsSafe,
@@ -26,11 +29,16 @@ import {
   litErr,
   litNum,
   litStr,
+  maxExpr,
+  minExpr,
+  mul,
   numVal,
   ref,
   resetProgram,
   resetProgramFast,
+  sub,
   type BatchUpdate,
+  type BinOpKind,
   type EngineState,
   type ErrorCode,
   type Expr,
@@ -52,9 +60,10 @@ function makeRng(seed: number): () => number {
 }
 
 const ERROR_CODES: ErrorCode[] = ["DIV0", "VALUE", "REF", "NUM", "NAME", "NA"]
+const BIN_OPS: BinOpKind[] = ["Sub", "Mul", "Div", "Less", "LessEq", "GreaterEq", "Eq", "NotEq", "Min", "Max"]
 
 function genExpr(rng: () => number, nodeIds: NodeId[], depth: number): Expr {
-  const roll = rng() % (depth <= 0 ? 5 : 10)
+  const roll = rng() % (depth <= 0 ? 5 : 13)
   if (roll <= 2) {
     const vRoll = rng() % 7
     if (vRoll === 0) return litNum((rng() % 9) - 3)
@@ -75,8 +84,10 @@ function genExpr(rng: () => number, nodeIds: NodeId[], depth: number): Expr {
       genExpr(rng, nodeIds, depth - 1),
     )
   }
-  if (roll === 8) return blankToZero(genExpr(rng, nodeIds, depth - 1))
-  return ifError(genExpr(rng, nodeIds, depth - 1), genExpr(rng, nodeIds, depth - 1))
+  if (roll === 9) return blankToZero(genExpr(rng, nodeIds, depth - 1))
+  if (roll === 10) return ifError(genExpr(rng, nodeIds, depth - 1), genExpr(rng, nodeIds, depth - 1))
+  const op = BIN_OPS[rng() % BIN_OPS.length]
+  return binOp(op, genExpr(rng, nodeIds, depth - 1), genExpr(rng, nodeIds, depth - 1))
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -228,6 +239,29 @@ test("M2 stack safety: deeply nested expression (5,000 nested Add/If/IfError ins
   const retry = evalFromScratchFast(state.program, "Deep")
   assert.deepEqual(retry.outcome, { tag: "Value", value: numVal(10 + expectedAdded) })
   assert.ok(retry.peakFrames >= expectedAdded)
+
+  // Deeply nested BinOp (5,000 Sub/Mul/Div/Min/Max frames inside one node)
+  let bExpr: Expr = ref("Base")
+  for (let i = 0; i < DEPTH; i++) {
+    const m = i % 5
+    if (m === 0) bExpr = sub(bExpr, litNum(-2)) // +2
+    else if (m === 1) bExpr = mul(bExpr, litNum(1))
+    else if (m === 2) bExpr = div(bExpr, litNum(1))
+    else if (m === 3) bExpr = maxExpr(bExpr, litNum(-999999))
+    else bExpr = minExpr(bExpr, litNum(999999))
+  }
+  let bState = mustBatchFast(createEngine(), [
+    { id: "Base", expr: litNum(10) },
+    { id: "DeepBinOp", expr: bExpr },
+    { id: "CheckEq", expr: eq(ref("DeepBinOp"), litNum(10 + 2 * (DEPTH / 5))) },
+  ])
+  const br = getNodeFast(bState, "CheckEq")
+  assert.deepEqual(br.outcome, { tag: "Value", value: { tag: "Bool", value: true } })
+  assert.equal(br.stats.retried, false)
+  assert.ok(br.stats.peakFrames >= DEPTH)
+  const bRetry = evalFromScratchFast(br.state.program, "CheckEq")
+  assert.deepEqual(bRetry.outcome, { tag: "Value", value: { tag: "Bool", value: true } })
+  assert.ok(bRetry.peakFrames >= DEPTH)
 })
 
 test("M2 stack safety: 10,000-node cycle that later breaks and recovers cleanly", () => {

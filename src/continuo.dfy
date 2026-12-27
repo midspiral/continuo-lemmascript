@@ -22,6 +22,13 @@ method SetToSeq<T>(s: set<T>) returns (res: seq<T>)
   }
 }
 
+function JSTruncDiv(a: int, b: int): int
+  requires b != 0
+{
+  var q := (if a < 0 then -a else a) / (if b < 0 then -b else b);
+  if (a < 0) != (b < 0) then -q else q
+}
+
 type NodeId = string
 
 type Revision = int
@@ -32,7 +39,9 @@ datatype Value = Num(value_Num: int) | Bool(value_Bool: bool) | Str(value_Str: s
 
 datatype Outcome = Value(value: Value) | Cycle
 
-datatype Expr = Lit(value: Value) | Ref(id: string) | Add(left: Expr, right: Expr) | Greater(left: Expr, right: Expr) | If(test: Expr, yes: Expr, no: Expr) | IfError(tryExpr: Expr, fallback: Expr) | BlankToZero(inner: Expr)
+datatype BinOpKind = Sub | Mul | Div | Less | LessEq | GreaterEq | Eq | NotEq | Min | Max
+
+datatype Expr = Lit(value: Value) | Ref(id: string) | Add(left: Expr, right: Expr) | Greater(left: Expr, right: Expr) | If(test: Expr, yes: Expr, no: Expr) | IfError(tryExpr: Expr, fallback: Expr) | BlankToZero(inner: Expr) | BinOp(op: BinOpKind, left: Expr, right: Expr)
 
 datatype Definition = Definition(expr: Expr, editedAt: int)
 
@@ -60,9 +69,9 @@ datatype ValidateIncResult = Clean(staged: map<string, Memo>, stats: ReadStats) 
 
 datatype ExprIncResult = Ok(value: Value, reads_: seq<string>, staged: map<string, Memo>, stats: ReadStats) | Abort
 
-datatype RetryFrame = NodeDone(id: string) | AddRight(right: Expr) | AddFinish(leftVal: int) | GreaterRight(right: Expr) | GreaterFinish(leftVal: int) | IfBranch(yes: Expr, no: Expr) | IfErrorFallback(fallback: Expr) | RetryBlankToZero
+datatype RetryFrame = NodeDone(id: string) | AddRight(right: Expr) | AddFinish(leftVal: int) | GreaterRight(right: Expr) | GreaterFinish(leftVal: int) | IfBranch(yes: Expr, no: Expr) | IfErrorFallback(fallback: Expr) | RetryBlankToZero | BinOpRight(op: BinOpKind, right: Expr) | BinOpFinish(op: BinOpKind, leftValue: Value)
 
-datatype IncFrame = ValidateDep(parentId: string, existing: Memo, idx: int) | FinishEval(id: string, hasExisting: bool, existingValue: Value, existingChangedAt: int) | IncRefDone(id: string, savedReads: seq<string>) | IncAddRight(right: Expr) | IncAddFinish(leftVal: int) | IncGreaterRight(right: Expr) | IncGreaterFinish(leftVal: int) | IncIfBranch(yes: Expr, no: Expr) | IncIfErrorFallback(fallback: Expr) | IncBlankToZero
+datatype IncFrame = ValidateDep(parentId: string, existing: Memo, idx: int) | FinishEval(id: string, hasExisting: bool, existingValue: Value, existingChangedAt: int) | IncRefDone(id: string, savedReads: seq<string>) | IncAddRight(right: Expr) | IncAddFinish(leftVal: int) | IncGreaterRight(right: Expr) | IncGreaterFinish(leftVal: int) | IncIfBranch(yes: Expr, no: Expr) | IncIfErrorFallback(fallback: Expr) | IncBlankToZero | IncBinOpRight(op: BinOpKind, right: Expr) | IncBinOpFinish(op: BinOpKind, leftValue: Value)
 
 datatype IncRunResult = Ok(memo: Memo, memos: map<string, Memo>, stats: ReadStats) | Abort(peakFrames: int)
 
@@ -132,6 +141,115 @@ function checkedAdd(a: int, b: int): Value
       Num((a + b))
 }
 
+function checkedSub(a: int, b: int): Value
+  requires isSafeInt(a)
+  requires isSafeInt(b)
+{
+  if ((b < 0) && (a > (MAX_SAFE_INT + b))) then
+    Err(ErrorCode.NUM)
+  else
+    if ((b > 0) && (a < (MIN_SAFE_INT + b))) then
+      Err(ErrorCode.NUM)
+    else
+      Num((a - b))
+}
+
+function checkedMul(a: int, b: int): Value
+  requires isSafeInt(a)
+  requires isSafeInt(b)
+{
+  if ((a == 0) || (b == 0)) then
+    Num(0)
+  else
+    var prod := (a * b);
+    if !(isSafeInt(prod)) then
+      Err(ErrorCode.NUM)
+    else
+      Num(prod)
+}
+
+function checkedDiv(a: int, b: int): Value
+  requires isSafeInt(a)
+  requires isSafeInt(b)
+{
+  if (b == 0) then
+    Err(ErrorCode.DIV0)
+  else
+    if (a == 0) then
+      Num(0)
+    else
+      var q := JSTruncDiv(a, b);
+      if (q == 0) then
+        Num(0)
+      else
+        if !(isSafeInt(q)) then
+          Err(ErrorCode.NUM)
+        else
+          Num(q)
+}
+
+function binOpRequiresNum(op: BinOpKind): bool
+{
+  ((!op.Eq?) && (!op.NotEq?))
+}
+
+function applyBinOp(op: BinOpKind, left: Value, right: Value): Value
+{
+  match left {
+    case Err(i_left_code) =>
+      left
+    case _ =>
+      match right {
+        case Err(i_right_code) =>
+          right
+        case _ =>
+          if op.Eq? then
+            Bool(valueEq(left, right))
+          else
+            if op.NotEq? then
+              Bool(!(valueEq(left, right)))
+            else
+              match left {
+                case Num(i_left_value) =>
+                  match right {
+                    case Num(i_right_value) =>
+                      var na := i_left_value;
+                      var nb := i_right_value;
+                      if op.Less? then
+                        Bool((na < nb))
+                      else
+                        if op.LessEq? then
+                          Bool((na <= nb))
+                        else
+                          if op.GreaterEq? then
+                            Bool((na >= nb))
+                          else
+                            if op.Min? then
+                              Num((if (na <= nb) then na else nb))
+                            else
+                              if op.Max? then
+                                Num((if (na >= nb) then na else nb))
+                              else
+                                if (!(isSafeInt(na)) || !(isSafeInt(nb))) then
+                                  Err(ErrorCode.NUM)
+                                else
+                                  if op.Sub? then
+                                    checkedSub(na, nb)
+                                  else
+                                    if op.Mul? then
+                                      checkedMul(na, nb)
+                                    else
+                                      checkedDiv(na, nb)
+                    case _ =>
+                      Err(ErrorCode.VALUE)
+                  }
+                case _ =>
+                  Err(ErrorCode.VALUE)
+              }
+      }
+  }
+}
+
 function exprNumsSafe(expr: Expr): bool
 {
   match expr {
@@ -152,6 +270,8 @@ function exprNumsSafe(expr: Expr): bool
       (exprNumsSafe(i_expr_tryExpr) && exprNumsSafe(i_expr_fallback))
     case BlankToZero(i_expr_inner) =>
       exprNumsSafe(i_expr_inner)
+    case BinOp(i_expr_op, i_expr_left, i_expr_right) =>
+      (exprNumsSafe(i_expr_left) && exprNumsSafe(i_expr_right))
   }
 }
 
@@ -172,6 +292,8 @@ function exprRefsDefined(expr: Expr, program: map<NodeId, Definition>): bool
       (exprRefsDefined(i_expr_tryExpr, program) && exprRefsDefined(i_expr_fallback, program))
     case BlankToZero(i_expr_inner) =>
       exprRefsDefined(i_expr_inner, program)
+    case BinOp(i_expr_op, i_expr_left, i_expr_right) =>
+      (exprRefsDefined(i_expr_left, program) && exprRefsDefined(i_expr_right, program))
   }
 }
 
@@ -228,8 +350,8 @@ function evalExprRef(remaining: int, expr: Expr, program: map<NodeId, Definition
             RefEvalResult(Outcome.Cycle, [i_expr_id])
           else
             var nextActive := (active + {i_expr_id});
-            var inner_2 := evalExprRef((remaining - 1), i_def_val.expr, program, nextActive);
-            RefEvalResult(inner_2.outcome, [i_expr_id])
+            var inner := evalExprRef((remaining - 1), i_def_val.expr, program, nextActive);
+            RefEvalResult(inner.outcome, [i_expr_id])
         else
           RefEvalResult(Outcome.Value(Err(ErrorCode.REF)), [i_expr_id])
     case Add(i_expr_left, i_expr_right) =>
@@ -316,6 +438,23 @@ function evalExprRef(remaining: int, expr: Expr, program: map<NodeId, Definition
           RefEvalResult(Outcome.Value(Num(0)), inner.reads_)
         else
           inner
+    case BinOp(i_expr_op, i_expr_left, i_expr_right) =>
+      var bl := evalExprRef(remaining, i_expr_left, program, active);
+      if bl.outcome.Cycle? then
+        bl
+      else
+        if bl.outcome.value.Err? then
+          bl
+        else
+          if (binOpRequiresNum(i_expr_op) && (!bl.outcome.value.Num?)) then
+            RefEvalResult(Outcome.Value(Err(ErrorCode.VALUE)), bl.reads_)
+          else
+            var br := evalExprRef(remaining, i_expr_right, program, active);
+            var bReads := (bl.reads_ + br.reads_);
+            if br.outcome.Cycle? then
+              RefEvalResult(Outcome.Cycle, bReads)
+            else
+              RefEvalResult(Outcome.Value(applyBinOp(i_expr_op, bl.outcome.value, br.outcome.value)), bReads)
   }
 }
 
@@ -693,6 +832,26 @@ function evalExprInc(rank: int, expr: Expr, program: map<NodeId, Definition>, re
           else
             inner
       }
+    case BinOp(i_expr_op, i_expr_left, i_expr_right) =>
+      var bl := evalExprInc(rank, i_expr_left, program, rev, staged, active);
+      match bl {
+        case Abort =>
+          ExprIncResult.Abort
+        case Ok(i_bl_value, i_bl_reads, i_bl_staged, i_bl_stats) =>
+          if i_bl_value.Err? then
+            bl
+          else
+            if (binOpRequiresNum(i_expr_op) && (!i_bl_value.Num?)) then
+              ExprIncResult.Ok(Err(ErrorCode.VALUE), i_bl_reads, i_bl_staged, i_bl_stats)
+            else
+              var br := evalExprInc(rank, i_expr_right, program, rev, i_bl_staged, active);
+              match br {
+                case Abort =>
+                  ExprIncResult.Abort
+                case Ok(i_br_value, i_br_reads, i_br_staged, i_br_stats) =>
+                  ExprIncResult.Ok(applyBinOp(i_expr_op, i_bl_value, i_br_value), (i_bl_reads + i_br_reads), i_br_staged, addStats(i_bl_stats, i_br_stats))
+              }
+      }
   }
 }
 
@@ -771,6 +930,11 @@ method exprNumsSafeFast(expr: Expr) returns (res: bool)
           case BlankToZero(_) =>
             StackExprSizePush(stack, i_cur_val.inner);
             stack := (stack + [i_cur_val.inner]);
+          case BinOp(_, _, _) =>
+            StackExprSizePush(stack, i_cur_val.right);
+            stack := (stack + [i_cur_val.right]);
+            StackExprSizePush(stack, i_cur_val.left);
+            stack := (stack + [i_cur_val.left]);
         }
       case None =>
         return true;
@@ -842,6 +1006,13 @@ method exprRefsDefinedFast(expr: Expr, program: map<NodeId, Definition>) returns
             StackExprSizePush(stack, i_cur_val.inner);
             StackRefsDefinedPush(stack, i_cur_val.inner, program);
             stack := (stack + [i_cur_val.inner]);
+          case BinOp(_, _, _) =>
+            StackExprSizePush(stack, i_cur_val.right);
+            StackRefsDefinedPush(stack, i_cur_val.right, program);
+            stack := (stack + [i_cur_val.right]);
+            StackExprSizePush(stack, i_cur_val.left);
+            StackRefsDefinedPush(stack, i_cur_val.left, program);
+            stack := (stack + [i_cur_val.left]);
         }
       case None =>
         return true;
@@ -1033,6 +1204,11 @@ method evalFromScratchFast(program: map<NodeId, Definition>, root: NodeId) retur
             RetryFramesPushNonNode(frames, nf, active, program);
             frames := (frames + [nf]);
             curExpr := curExpr.inner;
+          case BinOp(_, _, _) =>
+            var nf := BinOpRight(curExpr.op, curExpr.right);
+            RetryFramesPushNonNode(frames, nf, active, program);
+            frames := (frames + [nf]);
+            curExpr := curExpr.left;
         }
       } else {
         ghost var oldFrames := frames;
@@ -1143,6 +1319,27 @@ method evalFromScratchFast(program: map<NodeId, Definition>, root: NodeId) retur
                   case _ =>
 
                 }
+              case BinOpRight(_, _) =>
+                RetryFramesPopNonNode(oldFrames, active, program);
+                match curVal {
+                  case Err(_) =>
+
+                  case _ =>
+                    var i_t8 := binOpRequiresNum(i_f_val.op);
+                    if (i_t8 && (!curVal.Num?)) {
+                      curVal := Err(ErrorCode.VALUE);
+                    } else {
+                      var i_t9 := copyValue(curVal);
+                      var nf := BinOpFinish(i_f_val.op, i_t9);
+                      RetryFramesPushNonNode(frames, nf, active, program);
+                      frames := (frames + [nf]);
+                      curExpr := i_f_val.right;
+                      modeEval := true;
+                    }
+                }
+              case BinOpFinish(_, _) =>
+                RetryFramesPopNonNode(oldFrames, active, program);
+                curVal := applyBinOp(i_f_val.op, i_f_val.leftValue, curVal);
             }
           case None =>
             return RetryEvalResult(Outcome.Value(curVal), peakFrames);
@@ -1241,14 +1438,14 @@ method readNodeIncFast(program: map<NodeId, Definition>, rev: Revision, baseMemo
       var i_branch3: Option<Memo> := *;
       match overlayHit {
         case Some(i_overlayHit_val) =>
-          var i_t8 := copyMemo(i_overlayHit_val);
-          i_branch3 := Option.Some(i_t8);
+          var i_t10 := copyMemo(i_overlayHit_val);
+          i_branch3 := Option.Some(i_t10);
         case None =>
           var i_branch2: Option<Memo> := *;
           match baseHit {
             case Some(i_baseHit_val) =>
-              var i_t9 := copyMemo(i_baseHit_val);
-              i_branch2 := Option.Some(i_t9);
+              var i_t11 := copyMemo(i_baseHit_val);
+              i_branch2 := Option.Some(i_t11);
             case None =>
               i_branch2 := Option.None;
           }
@@ -1280,10 +1477,10 @@ method readNodeIncFast(program: map<NodeId, Definition>, rev: Revision, baseMemo
               program, rev
             );
             active := (active - {curNodeId});
-            var i_t10 := copyValue(existing.value.value);
-            var updatedMemo := Memo(i_t10, existing.value.changedAt, rev, existing.value.deps);
-            var i_t11 := copyMemo(updatedMemo);
-            overlay := overlay[curNodeId := i_t11];
+            var i_t12 := copyValue(existing.value.value);
+            var updatedMemo := Memo(i_t12, existing.value.changedAt, rev, existing.value.deps);
+            var i_t13 := copyMemo(updatedMemo);
+            overlay := overlay[curNodeId := i_t13];
             MergeMemoMapsUpdate(baseMemos, oldOverlay, curNodeId, updatedMemo);
             assert active == preActive;
             curMemo := updatedMemo;
@@ -1383,10 +1580,10 @@ method readNodeIncFast(program: map<NodeId, Definition>, rev: Revision, baseMemo
                   program, rev
                 );
                 active := (active - {i_f_val.parentId});
-                var i_t12 := copyValue(i_f_val.existing.value);
-                var updatedMemo := Memo(i_t12, i_f_val.existing.changedAt, rev, i_f_val.existing.deps);
-                var i_t13 := copyMemo(updatedMemo);
-                overlay := overlay[i_f_val.parentId := i_t13];
+                var i_t14 := copyValue(i_f_val.existing.value);
+                var updatedMemo := Memo(i_t14, i_f_val.existing.changedAt, rev, i_f_val.existing.deps);
+                var i_t15 := copyMemo(updatedMemo);
+                overlay := overlay[i_f_val.parentId := i_t15];
                 MergeMemoMapsUpdate(baseMemos, oldOverlay, i_f_val.parentId, updatedMemo);
                 curMemo := updatedMemo;
                 mode := 1;
@@ -1415,8 +1612,8 @@ method readNodeIncFast(program: map<NodeId, Definition>, rev: Revision, baseMemo
             ReadStats(defsExecuted, depsChecked, cacheHits, false, 0),
             program, rev
           );
-          var i_t14 := mergeMemoOverlay(baseMemos, overlay);
-          var merged := i_t14;
+          var i_t16 := mergeMemoOverlay(baseMemos, overlay);
+          var merged := i_t16;
           return IncRunResult.Ok(curMemo, merged, ReadStats(defsExecuted, depsChecked, cacheHits, false, peakFrames));
       }
     } else if (mode == 2) {
@@ -1455,6 +1652,10 @@ method readNodeIncFast(program: map<NodeId, Definition>, rev: Revision, baseMemo
           var nf := IncFrame.IncBlankToZero;
           frames := (frames + [nf]);
           curExpr := curExpr.inner;
+        case BinOp(_, _, _) =>
+          var nf := IncBinOpRight(curExpr.op, curExpr.right);
+          frames := (frames + [nf]);
+          curExpr := curExpr.left;
       }
     } else {
       var f := (if (|frames| > 0) then Some(frames[(|frames| - 1)]) else None);
@@ -1473,15 +1674,15 @@ method readNodeIncFast(program: map<NodeId, Definition>, rev: Revision, baseMemo
               active := (active - {i_f_val.id});
               var i_branch4 := i_f_val.hasExisting;
               if i_branch4 {
-                var i_t15 := valueEq(curVal, i_f_val.existingValue);
-                i_branch4 := i_t15;
+                var i_t17 := valueEq(curVal, i_f_val.existingValue);
+                i_branch4 := i_t17;
               }
               var sameVal := i_branch4;
-              var i_t16 := copyValue(curVal);
-              var i_t17 := copyNodeIds(curReads);
-              var newMemo := Memo(i_t16, (if sameVal then i_f_val.existingChangedAt else rev), rev, i_t17);
-              var i_t18 := copyMemo(newMemo);
-              overlay := overlay[i_f_val.id := i_t18];
+              var i_t18 := copyValue(curVal);
+              var i_t19 := copyNodeIds(curReads);
+              var newMemo := Memo(i_t18, (if sameVal then i_f_val.existingChangedAt else rev), rev, i_t19);
+              var i_t20 := copyMemo(newMemo);
+              overlay := overlay[i_f_val.id := i_t20];
               MergeMemoMapsUpdate(baseMemos, oldOverlay, i_f_val.id, newMemo);
               defsExecuted := (defsExecuted + 1);
               curMemo := newMemo;
@@ -1532,11 +1733,11 @@ method readNodeIncFast(program: map<NodeId, Definition>, rev: Revision, baseMemo
                   if (!curVal.Num?) {
                     curVal := Err(ErrorCode.VALUE);
                   } else {
-                    var i_t19 := isSafeInt(i_f_val.leftVal);
-                    var i_branch5 := !(i_t19);
+                    var i_t21 := isSafeInt(i_f_val.leftVal);
+                    var i_branch5 := !(i_t21);
                     if !(i_branch5) {
-                      var i_t20 := isSafeInt(curVal.value_Num);
-                      i_branch5 := !(i_t20);
+                      var i_t22 := isSafeInt(curVal.value_Num);
+                      i_branch5 := !(i_t22);
                     }
                     if i_branch5 {
                       curVal := Err(ErrorCode.NUM);
@@ -1639,6 +1840,48 @@ method readNodeIncFast(program: map<NodeId, Definition>, rev: Revision, baseMemo
                 case _ =>
 
               }
+            case IncBinOpRight(_, _) =>
+              match curVal {
+                case Err(_) =>
+                  StepIncMode3BinOpRightShort(
+                    i_f_val.op, i_f_val.right, curNodeId, curMemo, curExpr, curVal, curReads,
+                    oldFrames, active, MergeMemoMaps(baseMemos, oldOverlay),
+                    ReadStats(defsExecuted, depsChecked, cacheHits, false, 0),
+                    program, rev
+                  );
+
+                case _ =>
+                  var i_t23 := binOpRequiresNum(i_f_val.op);
+                  if (i_t23 && (!curVal.Num?)) {
+                    StepIncMode3BinOpRightShort(
+                      i_f_val.op, i_f_val.right, curNodeId, curMemo, curExpr, curVal, curReads,
+                      oldFrames, active, MergeMemoMaps(baseMemos, oldOverlay),
+                      ReadStats(defsExecuted, depsChecked, cacheHits, false, 0),
+                      program, rev
+                    );
+                    curVal := Err(ErrorCode.VALUE);
+                  } else {
+                    StepIncMode3BinOpRightEval(
+                      i_f_val.op, i_f_val.right, curNodeId, curMemo, curExpr, curVal, curReads,
+                      oldFrames, active, MergeMemoMaps(baseMemos, oldOverlay),
+                      ReadStats(defsExecuted, depsChecked, cacheHits, false, 0),
+                      program, rev
+                    );
+                    var i_t24 := copyValue(curVal);
+                    var nf := IncBinOpFinish(i_f_val.op, i_t24);
+                    frames := (frames + [nf]);
+                    curExpr := i_f_val.right;
+                    mode := 2;
+                  }
+              }
+            case IncBinOpFinish(_, _) =>
+              StepIncMode3BinOpFinish(
+                i_f_val.op, i_f_val.leftValue, curNodeId, curMemo, curExpr, curVal, curReads,
+                oldFrames, active, MergeMemoMaps(baseMemos, oldOverlay),
+                ReadStats(defsExecuted, depsChecked, cacheHits, false, 0),
+                program, rev
+              );
+              curVal := applyBinOp(i_f_val.op, i_f_val.leftValue, curVal);
             case _ =>
               IncFramesMode3Top(oldFrames, active, program);
               return IncRunResult.Abort(peakFrames);
@@ -1660,14 +1903,14 @@ method getNodeFast(state: EngineState, root: NodeId) returns (res: GetResult)
   ensures (res.stats.retried == getNode(state, root).stats.retried)
 {
   ReadNodeIncStatsNormal(2 * |state.program|, root, state.program, state.revision, state.memos, {});
-  var i_t21 := readNodeIncFast(state.program, state.revision, state.memos, root);
-  var attempt := i_t21;
+  var i_t25 := readNodeIncFast(state.program, state.revision, state.memos, root);
+  var attempt := i_t25;
   match attempt {
     case Ok(_, _, _) =>
       return GetResult(Outcome.Value(attempt.memo.value), EngineState(state.program, attempt.memos, state.revision), attempt.stats);
     case Abort(_) =>
-      var i_t22 := evalFromScratchFast(state.program, root);
-      var retry := i_t22;
+      var i_t26 := evalFromScratchFast(state.program, root);
+      var retry := i_t26;
       var peakFrames := (if (retry.peakFrames >= attempt.peakFrames) then retry.peakFrames else attempt.peakFrames);
       return GetResult(retry.outcome, state, ReadStats(0, 0, 0, true, peakFrames));
   }

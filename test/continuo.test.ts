@@ -6,30 +6,42 @@ import {
   MIN_SAFE_INT,
   add,
   applyBatch,
+  binOp,
   blankToZero,
   boolVal,
   clearCache,
   createEngine,
+  div,
   emptyVal,
+  eq,
   errVal,
   evalFromScratch,
   evalFromScratchDetail,
   getNode,
   greater,
+  greaterEq,
   ifError,
   ifExpr,
+  less,
+  lessEq,
   lit,
   litBool,
   litEmpty,
   litErr,
   litNum,
   litStr,
+  maxExpr,
+  minExpr,
+  mul,
+  notEq,
   numVal,
   ref,
   resetProgram,
   strVal,
+  sub,
   valueEq,
   type BatchUpdate,
+  type BinOpKind,
   type Definition,
   type EngineState,
   type ErrorCode,
@@ -137,6 +149,62 @@ function oracleEvalExpr(
         return { outcome: { tag: "Value", value: { tag: "Num", value: 0 } }, reads: inner.reads }
       }
       return inner
+    }
+    case "BinOp": {
+      const l = oracleEvalExpr(expr.left, program, active)
+      if (l.outcome.tag === "Cycle") return l
+      if (l.outcome.value.tag === "Err") return l
+      const numericOnly = expr.op !== "Eq" && expr.op !== "NotEq"
+      if (numericOnly && l.outcome.value.tag !== "Num") {
+        return { outcome: { tag: "Value", value: { tag: "Err", code: "VALUE" } }, reads: l.reads }
+      }
+      const r = oracleEvalExpr(expr.right, program, active)
+      const reads = [...l.reads, ...r.reads]
+      if (r.outcome.tag === "Cycle") return { outcome: { tag: "Cycle" }, reads }
+      if (r.outcome.value.tag === "Err") return { outcome: r.outcome, reads }
+      const lv = l.outcome.value
+      const rv = r.outcome.value
+      if (expr.op === "Eq") {
+        return { outcome: { tag: "Value", value: { tag: "Bool", value: valueEq(lv, rv) } }, reads }
+      }
+      if (expr.op === "NotEq") {
+        return { outcome: { tag: "Value", value: { tag: "Bool", value: !valueEq(lv, rv) } }, reads }
+      }
+      if (lv.tag !== "Num" || rv.tag !== "Num") {
+        return { outcome: { tag: "Value", value: { tag: "Err", code: "VALUE" } }, reads }
+      }
+      const a = BigInt(lv.value)
+      const b = BigInt(rv.value)
+      const lo = BigInt(MIN_SAFE_INT)
+      const hi = BigInt(MAX_SAFE_INT)
+      switch (expr.op) {
+        case "Less":
+          return { outcome: { tag: "Value", value: { tag: "Bool", value: a < b } }, reads }
+        case "LessEq":
+          return { outcome: { tag: "Value", value: { tag: "Bool", value: a <= b } }, reads }
+        case "GreaterEq":
+          return { outcome: { tag: "Value", value: { tag: "Bool", value: a >= b } }, reads }
+        case "Min":
+          return { outcome: { tag: "Value", value: { tag: "Num", value: Number(a <= b ? a : b) } }, reads }
+        case "Max":
+          return { outcome: { tag: "Value", value: { tag: "Num", value: Number(a >= b ? a : b) } }, reads }
+        case "Sub": {
+          const d = a - b
+          if (d < lo || d > hi) return { outcome: { tag: "Value", value: { tag: "Err", code: "NUM" } }, reads }
+          return { outcome: { tag: "Value", value: { tag: "Num", value: Number(d) } }, reads }
+        }
+        case "Mul": {
+          const p = a * b
+          if (p < lo || p > hi) return { outcome: { tag: "Value", value: { tag: "Err", code: "NUM" } }, reads }
+          return { outcome: { tag: "Value", value: { tag: "Num", value: Number(p) } }, reads }
+        }
+        case "Div": {
+          if (b === 0n) return { outcome: { tag: "Value", value: { tag: "Err", code: "DIV0" } }, reads }
+          const q = a / b
+          if (q < lo || q > hi) return { outcome: { tag: "Value", value: { tag: "Err", code: "NUM" } }, reads }
+          return { outcome: { tag: "Value", value: { tag: "Num", value: Number(q) } }, reads }
+        }
+      }
     }
   }
 }
@@ -622,6 +690,117 @@ test("value distinctness, adapter safe-int checks, batch rejections, and cache r
   assert.deepEqual(getNode(cleared, "B").outcome, { tag: "Value", value: numVal(1) })
 })
 
+test("verified BinOp operators: Sub, Mul, Div, comparisons, Min/Max, polymorphic Eq/NotEq, overflow, -0, short-circuit, and cutoff", () => {
+  let state = createEngine()
+  state = mustBatch(state, [
+    { id: "Self", expr: ref("Self") },
+    { id: "SubOk", expr: sub(litNum(10), litNum(25)) },
+    { id: "SubUnder", expr: sub(litNum(MIN_SAFE_INT), litNum(1)) },
+    { id: "SubOver", expr: sub(litNum(MAX_SAFE_INT), litNum(-1)) },
+    { id: "SubZero", expr: sub(litNum(MIN_SAFE_INT), litNum(MIN_SAFE_INT)) },
+    { id: "MulOk", expr: mul(litNum(-7), litNum(6)) },
+    { id: "MulBoundaryOk", expr: mul(litNum(94906265), litNum(94906266)) },
+    { id: "MulBoundaryOver", expr: mul(litNum(94906266), litNum(94906266)) },
+    { id: "MulNegZero", expr: mul(litNum(-5), litNum(0)) },
+    { id: "MulMaxNeg1", expr: mul(litNum(MAX_SAFE_INT), litNum(-1)) },
+    { id: "DivPos", expr: div(litNum(7), litNum(2)) },
+    { id: "DivNegL", expr: div(litNum(-7), litNum(2)) },
+    { id: "DivNegR", expr: div(litNum(7), litNum(-2)) },
+    { id: "DivNegBoth", expr: div(litNum(-7), litNum(-2)) },
+    { id: "DivNegZero", expr: div(litNum(-1), litNum(2)) },
+    { id: "DivZeroNum", expr: div(litNum(0), litNum(-5)) },
+    { id: "DivByZero", expr: div(litNum(10), litNum(0)) },
+    { id: "DivZeroByZero", expr: div(litNum(0), litNum(0)) },
+    { id: "DivMinNeg1", expr: div(litNum(MIN_SAFE_INT), litNum(-1)) },
+    { id: "LtTrue", expr: less(litNum(-2), litNum(3)) },
+    { id: "LtEq", expr: less(litNum(3), litNum(3)) },
+    { id: "LeEq", expr: lessEq(litNum(3), litNum(3)) },
+    { id: "GeEq", expr: greaterEq(litNum(3), litNum(3)) },
+    { id: "GeFalse", expr: greaterEq(litNum(2), litNum(3)) },
+    { id: "MinVal", expr: minExpr(litNum(12), litNum(-4)) },
+    { id: "MaxVal", expr: maxExpr(litNum(12), litNum(-4)) },
+    { id: "EqNumBool", expr: eq(litNum(0), litBool(false)) },
+    { id: "EqNumEmpty", expr: eq(litNum(0), litEmpty()) },
+    { id: "EqStrSame", expr: eq(litStr("ok"), litStr("ok")) },
+    { id: "EqEmptySame", expr: eq(litEmpty(), litEmpty()) },
+    { id: "NotEqDiff", expr: notEq(litStr("a"), litStr("b")) },
+    { id: "EqErrLeftShort", expr: eq(litErr("DIV0"), ref("Self")) },
+    { id: "EqErrRight", expr: eq(litStr("ok"), litErr("NA")) },
+    { id: "EqPolyCycle", expr: eq(litStr("ok"), ref("Self")) },
+    { id: "NumBinOpShort", expr: sub(litBool(true), ref("Self")) },
+    { id: "DivBinOpShort", expr: div(litStr("hi"), ref("Self")) },
+    { id: "CapIn", expr: litNum(150) },
+    { id: "CapClamped", expr: minExpr(ref("CapIn"), litNum(100)) },
+    { id: "CapDownstream", expr: mul(ref("CapClamped"), litNum(2)) },
+  ])
+
+  const checks: [NodeId, Outcome, NodeId[]?][] = [
+    ["SubOk", { tag: "Value", value: numVal(-15) }],
+    ["SubUnder", { tag: "Value", value: errVal("NUM") }],
+    ["SubOver", { tag: "Value", value: errVal("NUM") }],
+    ["SubZero", { tag: "Value", value: numVal(0) }],
+    ["MulOk", { tag: "Value", value: numVal(-42) }],
+    ["MulBoundaryOk", { tag: "Value", value: numVal(9007199231156490) }],
+    ["MulBoundaryOver", { tag: "Value", value: errVal("NUM") }],
+    ["MulNegZero", { tag: "Value", value: numVal(0) }],
+    ["MulMaxNeg1", { tag: "Value", value: numVal(MIN_SAFE_INT) }],
+    ["DivPos", { tag: "Value", value: numVal(3) }],
+    ["DivNegL", { tag: "Value", value: numVal(-3) }],
+    ["DivNegR", { tag: "Value", value: numVal(-3) }],
+    ["DivNegBoth", { tag: "Value", value: numVal(3) }],
+    ["DivNegZero", { tag: "Value", value: numVal(0) }],
+    ["DivZeroNum", { tag: "Value", value: numVal(0) }],
+    ["DivByZero", { tag: "Value", value: errVal("DIV0") }],
+    ["DivZeroByZero", { tag: "Value", value: errVal("DIV0") }],
+    ["DivMinNeg1", { tag: "Value", value: numVal(MAX_SAFE_INT) }],
+    ["LtTrue", { tag: "Value", value: boolVal(true) }],
+    ["LtEq", { tag: "Value", value: boolVal(false) }],
+    ["LeEq", { tag: "Value", value: boolVal(true) }],
+    ["GeEq", { tag: "Value", value: boolVal(true) }],
+    ["GeFalse", { tag: "Value", value: boolVal(false) }],
+    ["MinVal", { tag: "Value", value: numVal(-4) }],
+    ["MaxVal", { tag: "Value", value: numVal(12) }],
+    ["EqNumBool", { tag: "Value", value: boolVal(false) }],
+    ["EqNumEmpty", { tag: "Value", value: boolVal(false) }],
+    ["EqStrSame", { tag: "Value", value: boolVal(true) }],
+    ["EqEmptySame", { tag: "Value", value: boolVal(true) }],
+    ["NotEqDiff", { tag: "Value", value: boolVal(true) }],
+    ["EqErrLeftShort", { tag: "Value", value: errVal("DIV0") }, []],
+    ["EqErrRight", { tag: "Value", value: errVal("NA") }],
+    ["EqPolyCycle", { tag: "Cycle" }, ["Self"]],
+    ["NumBinOpShort", { tag: "Value", value: errVal("VALUE") }, []],
+    ["DivBinOpShort", { tag: "Value", value: errVal("VALUE") }, []],
+  ]
+
+  for (const [id, expected, expectedReads] of checks) {
+    const res = getNode(state, id)
+    state = res.state
+    assert.deepEqual(res.outcome, expected, `BinOp node ${id}`)
+    assert.deepEqual(res.outcome, oracleEvalRoot(state.program, id).outcome, `BinOp oracle ${id}`)
+    if (res.outcome.tag === "Value" && res.outcome.value.tag === "Num" && res.outcome.value.value === 0) {
+      assert.equal(Object.is(res.outcome.value.value, 0), true, `BinOp node ${id} must not produce -0`)
+    }
+    if (expectedReads !== undefined) {
+      assert.deepEqual(evalFromScratchDetail(state.program, id).reads, expectedReads, `BinOp reads ${id}`)
+    }
+    assertCacheInvariants(state, `binop-${id}`)
+  }
+
+  // Early cutoff through Min: CapIn 150 -> 200 keeps CapClamped = 100, CapDownstream body not re-executed!
+  state = getNode(state, "CapDownstream").state
+  assert.equal(state.memos.get("CapDownstream")?.changedAt, 1)
+  state = mustBatch(state, [{ id: "CapIn", expr: litNum(200) }])
+  const cutoff = getNode(state, "CapDownstream")
+  state = cutoff.state
+  assert.deepEqual(cutoff.outcome, { tag: "Value", value: numVal(200) })
+  assert.equal(state.memos.get("CapClamped")?.changedAt, 1)
+  assert.equal(state.memos.get("CapDownstream")?.changedAt, 1)
+  // CapIn + CapClamped executed (2), CapDownstream NOT executed!
+  assert.equal(cutoff.stats.defsExecuted, 2)
+  assert.equal(cutoff.stats.depsChecked, 2)
+  assertCacheInvariants(state, "binop-early-cutoff")
+})
+
 // ═══════════════════════════════════════════════════════════════════════════
 // 3. Seeded Differential Fuzzer Against Independent TypeScript Oracle (M1)
 // ═══════════════════════════════════════════════════════════════════════════
@@ -635,9 +814,10 @@ function makeRng(seed: number): () => number {
 }
 
 const ERROR_CODES: ErrorCode[] = ["DIV0", "VALUE", "REF", "NUM", "NAME", "NA"]
+const BIN_OPS: BinOpKind[] = ["Sub", "Mul", "Div", "Less", "LessEq", "GreaterEq", "Eq", "NotEq", "Min", "Max"]
 
 function genExpr(rng: () => number, nodeIds: NodeId[], depth: number): Expr {
-  const roll = rng() % (depth <= 0 ? 5 : 10)
+  const roll = rng() % (depth <= 0 ? 5 : 13)
   if (roll <= 2) {
     // Literal value
     const vRoll = rng() % 7
@@ -666,7 +846,9 @@ function genExpr(rng: () => number, nodeIds: NodeId[], depth: number): Expr {
     )
   }
   if (roll === 9) return blankToZero(genExpr(rng, nodeIds, depth - 1))
-  return ifError(genExpr(rng, nodeIds, depth - 1), genExpr(rng, nodeIds, depth - 1))
+  if (roll === 10) return ifError(genExpr(rng, nodeIds, depth - 1), genExpr(rng, nodeIds, depth - 1))
+  const op = BIN_OPS[rng() % BIN_OPS.length]
+  return binOp(op, genExpr(rng, nodeIds, depth - 1), genExpr(rng, nodeIds, depth - 1))
 }
 
 function runFuzzHistory(seed: number, steps: number): { edits: number; reads: number; cycles: number } {
