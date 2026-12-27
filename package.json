@@ -4,17 +4,29 @@
   "description": "A formally verified, zero-dependency incremental computing library in TypeScript (LemmaScript + Dafny + Quint).",
   "license": "MIT",
   "type": "module",
-  "types": "./dist/index.d.ts",
+  "types": "./src/index.ts",
   "exports": {
     ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    },
+    "./sheet": {
+      "types": "./src/sheet.ts",
+      "default": "./src/sheet.ts"
+    },
+    "./session": {
+      "types": "./src/session.ts",
+      "default": "./src/session.ts"
+    },
+    "./dist": {
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
     },
-    "./sheet": {
+    "./dist/sheet": {
       "types": "./dist/sheet.d.ts",
       "default": "./dist/sheet.js"
     },
-    "./session": {
+    "./dist/session": {
       "types": "./dist/session.d.ts",
       "default": "./dist/session.js"
     }
