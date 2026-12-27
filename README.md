@@ -5,9 +5,9 @@
 
 **Continuo is a formally verified incremental computation engine for TypeScript, demonstrated through an interactive spreadsheet with verified reference rewriting and a model-checked persistence protocol.**
 
-**[Try the live interactive spreadsheet demo →](https://midspiral.github.io/continuo-lemmascript/)** (runs locally in your browser with `localStorage`; see [`examples/sheet/README.md`](examples/sheet/README.md) for local run instructions and measured Chromium limits).
+**[Try the live interactive spreadsheet demo →](https://midspiral.github.io/continuo-lemmascript/)** · [Tutorial](TUTORIAL.md) · [What is proved?](VERIFICATION.md) · [Design](DESIGN.md) · [Retrospective](RETROSPECTIVE.md)
 
-Built with [LemmaScript](https://github.com/midspiral/LemmaScript), [Dafny](https://dafny.org/), and [Quint](https://quint-lang.org/), with zero runtime dependencies. Published as an open-source research and engineering showcase (not a stability commitment for the public API or npm distribution). New to incremental computation, Dafny, or Quint? Start with **[TUTORIAL.md](TUTORIAL.md)** (10-minute guide to how Continuo works and how to use all three layers). Also see [DESIGN.md](DESIGN.md) for the formal specification and [RETROSPECTIVE.md](RETROSPECTIVE.md) for an honest record of what the proofs held up against and every concrete bug caught outside them across M1–M4.
+Built with [LemmaScript](https://github.com/midspiral/LemmaScript), [Dafny](https://dafny.org/), and [Quint](https://quint-lang.org/), with zero runtime dependencies. Published as an open-source research and engineering showcase (not a stability commitment for the public API or npm distribution; see [`examples/sheet/README.md`](examples/sheet/README.md) for local demo instructions and measured Chromium limits).
 
 ## Architecture
 
@@ -19,7 +19,7 @@ Built with [LemmaScript](https://github.com/midspiral/LemmaScript), [Dafny](http
 
 ## Verification Scope & Boundaries
 
-Different layers carry different guarantees:
+See [What is proved?](VERIFICATION.md) for worked examples and links to the proofs, model and tests.
 
 - **Proved in Dafny (all inputs, zero `assume`s / zero `axiom`s):** Only [`src/continuo.ts`](src/continuo.ts) (incremental computation engine) and [`src/sheet_core.ts`](src/sheet_core.ts) (coordinate arithmetic, signed fill, structural insert/delete rewrites, range bounds, and AST depth preservation) are translated via LemmaScript and verified directly in Dafny (`src/*.dfy` is additions-only over `src/*.dfy.gen`).
 - **Model-checked in bounded TLC + MBT replay (not unbounded Dafny proofs):** [`src/session.ts`](src/session.ts) is verified against [`specs/session.qnt`](specs/session.qnt) within explicit finite bounds (2 cells, revisions `0..4`, history depth `2`, at most 1 pending save) with 6 individual targeted-invariant mutants and 2,800 replayed traces. Bounded safety checking provides no liveness or eventual-delivery guarantee without a host weak-fairness assumption on async storage resolution.
